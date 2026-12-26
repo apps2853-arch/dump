@@ -1,7 +1,7 @@
 --!nocheck
 --[[
-	LUCID • Miner v21 Premium | Luau | исходник diamond_xray_miner_v4.lua (v19, 20967add)
-	Auto Totem, Визуалы и обзор F5. Настройки эффектов изначально выключены.
+	LUCID • Miner v22 Premium | Luau | diamond_xray_miner_v4.lua (v21, c3ef0648)
+	Авторские текстуры неба, частиц и тумана. Настройки эффектов изначально выключены.
 	Авто-майн и авто-незерит продолжают тоннель на текущей высоте без разворотов по таймеру.
 	Если нет безопасной клетки, работа приостанавливается. Учитываются только загруженные блоки.
 	Карта X/Z показывает последние точки сессии, счётчик добычи использует прирост инвентаря.
@@ -25,9 +25,8 @@ local UserInputService = game:GetService("UserInputService")
 -- Конфиг
 ---------------------------------------------------------------------------
 local CONFIG = {
-	-- Dump_121052588875852 / Client.Controller, Sky, Look, Renderer, Backends.Parts
-	Scene = {back=2,front=3,distance=4,attribute="camera_distance",section=16,
-		world="MCWorld",dome="MCSky",bodies="MCCelestial"},
+	-- Dump_121052588875852 / Client.Look, Client.Sky
+	Scene = {dome="MCSky",bodies="MCCelestial"},
 	Radius = 24, -- блоков, радиус подсветки и поиска руды
 	MaxMarkers = 200,
 	-- Dump_121052588875852, World.BlockRegistry.txt. Names resolved by tryId at startup.
@@ -385,7 +384,7 @@ end
 ---------------------------------------------------------------------------
 -- Состояние, ввод, интерфейс
 ---------------------------------------------------------------------------
-local State = { Xray = false, Mine = false, Sell = true, AntiDie = false, AutoTotem=false, ShaderSky=false, RiverMist=false, WorldFX=false, WallView=false, Eat = false, Craft = false, Chorus = false, Netherite = false, Fly = false, Path = CONFIG.ShowPath, StorageESP=false, ESPTracers=false, ESPChest=true, ESPBarrel=true, ESPEnderChest=true, KillAura=false, SilentAim=true, AuraFast=true, PlayerESP=false, PlayerNames=true, PlayerBoxes=true }
+local State = { Xray = false, Mine = false, Sell = true, AntiDie = false, AutoTotem=false, ShaderSky=false, RiverMist=false, WorldFX=false, Eat = false, Craft = false, Chorus = false, Netherite = false, Fly = false, Path = CONFIG.ShowPath, StorageESP=false, ESPTracers=false, ESPChest=true, ESPBarrel=true, ESPEnderChest=true, KillAura=false, SilentAim=true, AuraFast=true, PlayerESP=false, PlayerNames=true, PlayerBoxes=true }
 local connections = {}
 local destroyed = false
 local gui, statusLabel, buttons = nil, nil, {}
@@ -4384,7 +4383,6 @@ do
 	local Names=req(Client,"NameTags")
 	local Model=req(Client,"PlayerModel")
 	local Attributes=req(Shared,"Survival","PlayerAttributeList")
-	PlayerTools.cameraAttributes=Attributes
 	local Bus=req(Client,"Ext","Bus")
 	local function validNumber(v) return type(v)=="number" and v==v and math.abs(v)<math.huge end
 	function P.available()
@@ -4817,19 +4815,17 @@ do
 	end
 end
 
--- Dump_121052588875852, Client.Controller.frame, Renderer._chunkFolder,
--- Backends.Parts.build, Look.apply and Sky.start. All changes are local.
-local Visuals={theme=1,light=UserInputService.TouchEnabled==true,live={},keys={"WallView","ShaderSky","RiverMist","WorldFX"}}
-do
+-- Dump_121052588875852 / Client.Look, Sky and SkySprites.
+local Visuals={theme=1,light=UserInputService.TouchEnabled==true,live={},keys={"ShaderSky","RiverMist","WorldFX"}}
+function Visuals.init()
 	local V=Visuals
 	local rgb,v3=Color3.fromRGB,Vector3.new
 	local lighting=game:GetService("Lighting")
-	local attr=PlayerTools.cameraAttributes
 	local cfg=CONFIG.Scene
 	V.themes={
-		{name="Рассвет",top=rgb(43,79,148),mid=rgb(120,176,224),low=rgb(247,190,183),haze=rgb(255,230,193),dust=rgb(255,204,117),mist=rgb(195,218,228),tint=rgb(255,248,241)},
-		{name="Полярная ночь",top=rgb(9,15,53),mid=rgb(42,65,123),low=rgb(86,172,184),haze=rgb(185,202,241),dust=rgb(116,252,238),mist=rgb(129,161,197),tint=rgb(232,246,255)},
-		{name="Закат",top=rgb(40,28,95),mid=rgb(124,92,181),low=rgb(249,125,155),haze=rgb(255,196,144),dust=rgb(255,156,190),mist=rgb(218,175,207),tint=rgb(255,236,242)}
+		{name="Сакура",brush="petal",detail="Лепестки сакуры",dust=rgb(255,181,212),mist=rgb(226,215,238),tint=rgb(255,249,250)},
+		{name="Затмение",brush="wing",detail="Лунные бабочки",dust=rgb(141,229,255),mist=rgb(141,169,211),tint=rgb(235,246,255)},
+		{name="Янтарь",brush="leaf",detail="Золотые листья",dust=rgb(255,205,127),mist=rgb(243,193,160),tint=rgb(255,243,229)}
 	}
 	local function make(kind,parent,props)
 		local obj=Instance.new(kind)
@@ -4851,35 +4847,28 @@ do
 		elseif before~=item.last then item.old=before end
 		if before~=value then o[key]=value end
 		item.last=o[key]
-		item.tick=s.tick
 	end
 	local function revert(o,key,item)
 		if o[key]==item.last then o[key]=item.old end
 	end
-	local function restore(s,all)
+	local function restore(s)
 		for o,row in s.changed do
-			for key,item in row do
-				if all or item.tick~=s.tick then
-					pcall(revert,o,key,item)
-					row[key]=nil
-				end
-			end
-			if not next(row) then s.changed[o]=nil end
+			for key,item in row do pcall(revert,o,key,item) end
 		end
+		table.clear(s.changed)
 	end
 	function V.drop(k)
 		local s=V.live[k]
 		if not s then return end
 		V.live[k]=nil
-		restore(s,true)
+		s.job=nil
+		restore(s)
 		if s.root then pcall(s.root.Destroy,s.root) end
 		for _,obj in s.effects do pcall(obj.Destroy,obj) end
+		for img in s.images do pcall(img.Destroy,img) end
 	end
 	function V.reset()
 		for _,k in V.keys do V.drop(k) end
-	end
-	function V.restyle()
-		for _,k in {"ShaderSky","RiverMist","WorldFX"} do V.drop(k) end
 	end
 	local function root(s,k)
 		s.root=Instance.new("Folder")
@@ -4887,277 +4876,376 @@ do
 		s.root.Parent=s.cam
 		return s.root
 	end
-	local function disk(parent,x,y,w,h,color,alpha)
-		local d=make("Frame",parent,{AnchorPoint=Vector2.new(.5,.5),Position=UDim2.fromOffset(x,y),
-			Size=UDim2.fromOffset(w,h),BackgroundColor3=color,BackgroundTransparency=alpha,BorderSizePixel=0})
-		make("UICorner",d,{CornerRadius=UDim.new(1,0)})
-		return d
+	-- LUCID v22. All textures below are computed locally in RGBA, no image IDs.
+	local abs,sqrt,sin,cos,exp,max,min,clamp,noise=math.abs,math.sqrt,math.sin,math.cos,math.exp,math.max,math.min,math.clamp,math.noise
+	local function smooth(x)
+		x=clamp(x,0,1)
+		return x*x*(3-2*x)
 	end
-	local function gradient(p,colors)
-		local t={}
-		for i,stop in colors do t[i]=ColorSequenceKeypoint.new(stop[1],stop[2]) end
-		make("UIGradient",p,{Rotation=90,Color=ColorSequence.new(t)})
+	local function byte(x)
+		return clamp(x+.5,0,255)
 	end
-	-- Six camera-centred faces. Equal edge stops keep the horizon continuous during a turn.
-	local function sky(s,p)
-		local group=root(s,"Sky")
-		local rng=Random.new(7021)
-		local night=V.theme==2
-		local white=rgb(255,255,255)
-		local r=960
-		s.faces,s.clouds,s.twinkle,s.veils={},{},{},{}
-		for i,dir in {v3(0,0,-1),v3(1,0,0),v3(0,0,1),v3(-1,0,0),v3(0,1,0),v3(0,-1,0)} do
-			local part=plane(group,"Horizon"..i,v3(2*r+.12,2*r+.12,.05))
-			local up=i<=4 and v3(0,1,0) or v3(0,0,1)
-			s.faces[i]={part=part,cf=CFrame.lookAt(dir*r,v3(0,0,0),up)}
-			local surface=make("SurfaceGui",part,{Face=Enum.NormalId.Front,LightInfluence=0,AlwaysOnTop=false,
-				SizingMode=Enum.SurfaceGuiSizingMode.FixedSize,CanvasSize=Vector2.new(1024,1024),MaxDistance=5000})
-			local bg=make("Frame",surface,{Size=UDim2.new(1,0,1,0),BorderSizePixel=0,ClipsDescendants=true,
-				BackgroundColor3=i==5 and p.top or i==6 and p.haze or white})
-			if i<=4 then
-				gradient(bg,{{0,p.top},{.08,p.top},{.31,p.mid},{.442,p.low},{.503,p.haze},{1,p.haze}})
+	local function pixel(buf,at,r,g,b,a)
+		buffer.writeu8(buf,at,byte(r))
+		buffer.writeu8(buf,at+1,byte(g))
+		buffer.writeu8(buf,at+2,byte(b))
+		buffer.writeu8(buf,at+3,byte(a))
+	end
+	local function mix(a,b,t)
+		return a[1]+(b[1]-a[1])*t,a[2]+(b[2]-a[2])*t,a[3]+(b[3]-a[3])*t
+	end
+	-- Each face is sampled along a unit direction, including the shared edges and poles.
+	local function direction(i,u,v)
+		local f=1/sqrt(1+u*u+v*v)
+		if i==1 then return u*f,v*f,-f end
+		if i==2 then return f,v*f,u*f end
+		if i==3 then return -u*f,v*f,f end
+		if i==4 then return -f,v*f,-u*f end
+		if i==5 then return u*f,f,v*f end
+		return u*f,-f,-v*f
+	end
+	local skies={
+		-- zenith, upper sky, low sky, horizon, cloud shadows, sunlit edge, sun XYZ and radius
+		{{23,56,131},{64,139,220},{255,169,196},{255,222,193},{148,117,185},{255,233,224},.345,.297,-.89,.062},
+		{{5,6,27},{25,23,78},{66,68,146},{148,165,215},{31,31,79},{123,199,251},.305,.429,-.85,.108},
+		{{26,14,55},{104,40,104},{242,82,72},{255,183,84},{91,35,74},{255,186,87},.37,.247,-.9,.097}
+	}
+	local function radiance(i,x,y,z)
+		local p=skies[i]
+		local h=max(0,y)
+		local r,g,b
+		if h<.12 then r,g,b=mix(p[4],p[3],smooth(h/.12))
+		elseif h<.56 then r,g,b=mix(p[3],p[2],smooth((h-.12)/.44))
+		else r,g,b=mix(p[2],p[1],smooth((h-.56)/.44)) end
+		if y<0 then
+			local f=1-.58*smooth(-y)
+			return r*f,g*f,b*f
+		end
+		local dx,dy,dz=x-p[7],y-p[8],z-p[9]
+		local d=sqrt(dx*dx+dy*dy+dz*dz)
+		local sun=d-p[10]
+		local edge=abs(sun)
+		local night=i==2
+		local light=exp(-d*2.7)
+		local glare=exp(-edge*24)
+		local n=noise(x*3+13,y*3,z*3-5)
+		local m=noise(x*7-4,y*7+4,z*7)
+		if night then
+			-- A wispy galactic band and a folded, back-lit aurora.
+			local milky=exp(-abs(y-.58-.37*x+.19*z+n*.11)*6)
+			local density=max(0,.52+n+m*.5+noise(x*28,y*28,z*28)*.18)*milky
+			local ridge=y-.35-.17*sin(5*x+3*z)-.08*sin(x*11-z*7)-.081*n
+			local beam=.56+.29*sin(34*x+23*z+6*m)+.12*sin(78*z-52*x)
+			local glow=exp(-abs(ridge)*(ridge>0 and 5 or 52))*beam*smooth(h*6)
+			r+=density*74+glow*4
+			g+=density*49+glow*163
+			b+=density*105+glow*110
+			local silver=glare*103+exp(-edge*116)*139
+			r+=silver*.73 g+=silver*.91 b+=silver
+			local ring=abs(dy+.21*dx)
+			local arc=exp(-ring*155)*exp(-d*2.6)
+			r+=arc*51 g+=arc*101 b+=arc*130
+			if sun<0 then
+				local rim=exp(sun*240)
+				r=8+rim*180 g=9+rim*209 b=31+rim*220
 			end
-			if i==6 then continue end
-			for j=1,(V.light and 14 or night and 68 or 32) do
-				local x,y=rng:NextInteger(9,1015),rng:NextInteger(9,i==5 and 1015 or 344)
-				local size=rng:NextNumber(1.05,2.7)
-				local a=rng:NextNumber(.16,.62)+(V.theme==1 and .3 or 0)
-				local star=disk(bg,x,y,size,size,white,a)
-				if j%8==0 then
-					disk(bg,x,y,1,9,white,.82) disk(bg,x,y,9,1,white,.82)
-					table.insert(s.twinkle,{d=star,a=a,t=x*.013})
-				end
-			end
-			if i==5 then continue end
-			if night and (i==1 or i==3) then
-				-- Vertical translucent curtains with a curved lower edge and independently drifting folds.
-				local n=V.light and 24 or 56
-				local key=NumberSequenceKeypoint.new
-				local fade=NumberSequence.new({key(0,1),key(.46,.93),key(.8,.57),key(.94,.21),key(1,1)})
-				for j=1,n do
-					local u=(j-.5)/n
-					local x=64+896*u
-					local h=145+60*math.sin(5*u+i)
-					local phase=9*u+i
-					local tail=make("Frame",bg,{AnchorPoint=Vector2.new(.5,1),Position=UDim2.fromOffset(x,306),
-						BorderSizePixel=0,Size=UDim2.fromOffset(896/n+1,h),BackgroundColor3=white,BackgroundTransparency=1})
-					local tint=make("UIGradient",tail,{Rotation=90,Transparency=fade})
-					tint.Color=ColorSequence.new(rgb(166,112,255),rgb(76,255,203))
-					table.insert(s.veils,{d=tail,x=x,t=phase,edge=math.sin(math.pi*u)^2})
-				end
-			end
-			if i==1 then
-				local x,y=640,night and 249 or 401
-				local glow=night and rgb(185,233,255) or p.haze
-				for j=18,1,-1 do
-					local width=63+j*j*.94
-					disk(bg,x,y,width,width,glow,.965-j*.0006)
-				end
-				disk(bg,x,y,64,64,night and rgb(229,247,255) or rgb(255,252,224),0)
-				if night then
-					for _,m in {{-14,-10,11},{9,15,13},{16,-12,6},{-10,9,5}} do
-						disk(bg,x+m[1],y+m[2],m[3],m[3],p.mid,.88)
-					end
-				end
-			end
-			for j=1,(V.light and 3 or 6) do
-				local x,y=rng:NextInteger(187,837),rng:NextInteger(321,476)
-				local w=rng:NextInteger(90,235)
-				local strand=disk(bg,x,y,w,rng:NextInteger(3,10),p.haze,.82)
-				strand.Rotation=rng:NextNumber(-3,3)
-				local key=NumberSequenceKeypoint.new
-				make("UIGradient",strand,{Transparency=NumberSequence.new({
-					key(0,1),key(.34,.08),key(.58,.14),key(1,1)})})
-				disk(strand,w*.43,-4,w*.59,5,p.haze,.88)
-				disk(strand,w*.61,11,w*.82,3,p.haze,.91)
-				table.insert(s.clouds,{d=strand,x=x,y=y,t=i*2+j*.37})
+		else
+			local a=light*94+glare*61
+			r+=a g+=a*.72 b+=a*.36
+			if sun<0 then
+				r=255 g=251 b=i==1 and 245 or 185
 			end
 		end
-		s.effects[1]=make("ColorCorrectionEffect",s.cam,{Name="LucidLight",TintColor=p.tint,Contrast=.045,Saturation=.08})
-		s.effects[2]=make("BloomEffect",s.cam,{Name="LucidBloom",Intensity=.13,Size=22,Threshold=1.15})
+		-- Perspective cloud field. Broad silhouettes, broken edges and small turbulent filaments.
+		local q=1/(.21+h)
+		local u,v=x*q*1.52,z*q*1.52
+		local warp=noise(u*.62+6.8,v*.62,-1.7)
+		local w=u+warp*.45
+		local k=v+warp*.23
+		local f=noise(w,k,8.7)+.54*noise(w*2.13,k*2.13,-2.3)+.26*noise(w*4.4,k*4.4,1.3)
+			+.135*noise(w*9.1,k*9.1,3.8)+.066*noise(w*18.6,k*18.6,6.6)
+		local field=f+.18*sin(4*y+3*x-4*z)+.10-h*.52
+		if night then field-=.19 end
+		field-=.52*exp(-d*4)
+		local wisps=smooth((noise(x*5,y*19+.65*n,z*5)+.46*m-.04)*1.6)*.32
+		local cloud=smooth((field+.12)*3.2)
+		local opacity=(cloud+(1-cloud)*wisps)*smooth(y*12)*(night and .81 or .95)
+		local shade=clamp(.65-field*.82+m*.21+light*.57+n*.3,0,1)
+		local cr,cg,cb=mix(p[5],p[6],shade)
+		local lining=exp(-abs(field-.015)*10)*(.16+light)*110
+		r+=(cr+lining-r)*opacity
+		g+=(cg+lining*.71-g)*opacity
+		b+=(cb+lining*.42-b)*opacity
+		-- Directional star field never changes when the camera rotates.
+		if h>.16 and (night or i==3) and sun>0 then
+			local scatter=noise(x*167+17,y*167,z*167)
+			if scatter>.52 then
+				local star=(scatter-.52)*1060*(1-opacity)*smooth((h-.16)*3)*(night and 1 or .42)
+				r+=star g+=star b+=star
+			end
+		end
+		local horizon=smooth(y*15)
+		return p[4][1]+(r-p[4][1])*horizon,p[4][2]+(g-p[4][2])*horizon,p[4][3]+(b-p[4][3])*horizon
+	end
+	local function faceRow(buf,i,face,size,j)
+		local v=1-2*j/(size-1)
+		for a=0,size-1 do
+			local r,g,b=radiance(i,direction(face,a*2/(size-1)-1,v))
+			pixel(buf,(j*size+a)*4,r,g,b,255)
+		end
+	end
+	local function sprite(kind,x,y)
+		local t=x*x+y*y
+		if kind=="mist" then
+			local ridge=noise(2.2*x,1.8*y,3.18)
+			local wav=y+.42*ridge+.085*sin(7*x)
+			local fog=noise(4*x,3*wav,2.4)+.44*noise(10*x,6*wav,-3.3)+.25*noise(18*x,12*y,2.08)
+			local veil=exp(-wav*wav*6)*smooth(1-x*x)*smooth(1-y*y)
+			return 255,255,255,255*veil*clamp(.55+fog*.64,.04,1)
+		elseif kind=="petal" then
+			y=y*1.14-.045
+			local u=x-.21*y*y+.045
+			local a=abs(u)
+			local cut=smooth((.85-y*y-2.67*u*u-.26*y-.37*exp(-a*16)*max(0,-y))*18)
+			local fold=exp(-abs(u+.022*sin(6*y))*23)
+			local shade=clamp(.39+.47*u-.31*y+.19*sin(6*u-2*y),0,1)
+			return 255,112+127*shade+fold*36,166+79*shade+fold*22,255*cut
+		elseif kind=="wing" then
+			local u=abs(x)
+			local top=((u-.45)/.385)^2+((y+.28+.54*(u-.42))/.34)^2
+			local tip=((u-.34)/.31)^2+((y-.28-.28*(u-.34))/.25)^2
+			local outline=min(top,tip)
+			local mask=smooth((1-outline)*11)*smooth(u*19)
+			local line=abs(sin(math.atan2(y,u)*9+u*1.9))
+			local ink=smooth((line-.04)*5)*smooth((1-outline)*3.9)
+			local spot=exp(-((u-.59)^2+(y+.36)^2)*81)
+			local body=exp(-x*x*1280-y*y*14)
+			local halo=exp(-4.5*t)*.46
+			return 55+ink*62+spot*149+body*179,94+ink*119+spot*74+body*182,253,255*min(1,body+mask+halo)
+		elseif kind=="leaf" then
+			local u=x+.19*sin(3*y)
+			local a=abs(u)
+			local inside=smooth((.34*(1-y*y*1.39)-a)*24)
+			local line=exp(-a*29)
+			local vein=exp(-abs(sin(14*y+9*a))*6)
+			return 255,107+83*(u+.3)+line*60+32*vein,40+58*line+32*vein,255*inside
+		else
+			local cross=exp(-abs(x*y)*108-4.1*t)
+			local core=exp(-t*142)
+			local glow=exp(-t*8)
+			return 255,255,255,min(255,255*core+110*glow+cross*181)
+		end
+	end
+	local function spriteRow(buf,kind,w,h,j)
+		for col=0,w-1 do
+			local r,g,b,a=sprite(kind,col*2/(w-1)-1,j*2/(h-1)-1)
+			pixel(buf,4*(j*w+col),r,g,b,a)
+		end
+	end
+	-- Dump_121052588875852, Client.UI.Gfx and Client.CombatEffects26 use this pixel upload path.
+	local function upload(s,buf,w,h)
+		local size=Vector2.new(w,h)
+		local image=game:GetService("AssetService"):CreateEditableImage({Size=size})
+		if not image then return nil end
+		s.images[image]=true
+		image:WritePixelsBuffer(Vector2.new(0,0),size,buf)
+		return {source=image,content=Content.fromObject(image)}
+	end
+	local function free(s,img)
+		if img then
+			s.images[img.source]=nil
+			img.source:Destroy()
+		end
+	end
+	local function spriteTexture(s,kind,w,h)
+		local buf=buffer.create(w*h*4)
+		for j=0,h-1 do
+			spriteRow(buf,kind,w,h,j)
+			if j%4==3 then coroutine.yield() end
+		end
+		local data=upload(s,buf,w,h)
+		assert(data,"Нет памяти для текстуры "..kind)
+		return data.content
+	end
+	local function skyFaces(s,p)
+		local radius=952
+		local faces={}
+		for i=1,6 do
+			local normal=v3(direction(i,0,0))
+			local up=i<=4 and v3(0,1,0) or v3(0,0,i==5 and 1 or -1)
+			local part=plane(s.root,"Atmosphere"..i,v3(radius*2+.15,radius*2+.15,.05))
+			local surface=make("SurfaceGui",part,{Face=Enum.NormalId.Front,LightInfluence=0,AlwaysOnTop=false,
+				SizingMode=Enum.SurfaceGuiSizingMode.FixedSize,CanvasSize=Vector2.new(896,896),MaxDistance=5000})
+			local image=make("ImageLabel",surface,{Size=UDim2.fromScale(1,1),BackgroundTransparency=1,BorderSizePixel=0})
+			faces[i]={image=image,part=part,cf=CFrame.lookAt(normal*radius,v3(0,0,0),up)}
+		end
+		s.effects[1]=make("ColorCorrectionEffect",s.cam,{Name="LucidLight",TintColor=p.tint,Contrast=.035,Saturation=.06})
+		s.effects[2]=make("BloomEffect",s.cam,{Name="LucidBloom",Intensity=.115,Size=18,Threshold=1.16})
+		s.faces=faces
+	end
+	local function skyBake(s,p)
+		root(s,"Panorama")
+		local theme=V.theme
+		local final=V.light and 224 or 448
+		for _,size in {64,final} do
+			local buf=buffer.create(size*size*4)
+			local staged={}
+			for i=1,6 do
+				for y=0,size-1 do
+					faceRow(buf,theme,i,size,y)
+					if y%2==1 then
+						s.progress=size==64 and 0 or math.floor(((i-1)*size+y+1)*100/(6*size))
+						coroutine.yield()
+					end
+				end
+				staged[i]=upload(s,buf,size,size)
+				if not staged[i] then
+					for _,img in staged do free(s,img) end
+					if not s.faces then error("Недостаточно памяти для неба") end
+					s.progress=nil s.lowMemory=true
+					return
+				end
+				coroutine.yield()
+			end
+			if not s.faces then skyFaces(s,p) end
+			for i,q in s.faces do
+				q.image.ImageContent=staged[i].content
+				free(s,q.data)
+				q.data=staged[i]
+			end
+			s.resolution=size
+			coroutine.yield()
+		end
+		s.progress=nil
+	end
+	-- Limit work per frame. A dropped scene owns the coroutine and all of its staged images.
+	local function bake(s,p,fn)
+		if s.ready then return end
+		if not s.job then s.job=coroutine.create(function() fn(s,p) end) end
+		local deadline=os.clock()+(V.light and .0016 or .0027)
+		for _=1,32 do
+			local ok,err=coroutine.resume(s.job)
+			if not ok then error(err) end
+			if coroutine.status(s.job)=="dead" then s.job=nil s.ready=true break end
+			if os.clock()>=deadline then break end
+		end
 	end
 	function V.ShaderSky(s,c,now,p)
-		if not s.root then sky(s,p) end
+		bake(s,p,skyBake)
+		if not s.faces then return end
+		s.start=s.start or now
+		local yaw=CFrame.Angles(0,(now-s.start)*.004,0)
 		local pos=s.cam.CFrame.Position
-		for _,f in s.faces do f.part.CFrame=f.cf+pos end
+		for _,f in s.faces do f.part.CFrame=yaw*f.cf+pos end
 		if now<(s.next or 0) then return end
-		s.next=now+(V.light and .10 or .05)
+		s.next=now+.25
 		local dome=s.cam:FindFirstChild(cfg.dome)
-		if dome and (dome~=s.dome or now>=(s.rescan or 0)) then
-			s.dome=dome s.rescan=now+.65
+		if dome then
 			for _,obj in dome:GetChildren() do
 				if obj:IsA("BasePart") then set(s,obj,"LocalTransparencyModifier",1) end
 			end
 		end
 		local bodies=s.cam:FindFirstChild(cfg.bodies)
 		if bodies and bodies:IsA("Folder") then set(s,bodies,"Parent",nil) end
-		for _,q in s.veils do
-			local fold=math.sin(q.t+now*.17)
-			local ripple=math.sin(2.4*q.t-now*.29)
-			q.d.Position=UDim2.fromOffset(q.x,296+41*fold+13*ripple)
-			q.d.BackgroundTransparency=1-q.edge*(.36+.13*ripple+.07*fold)
+	end
+	-- An attachment in world space holds a hand-drawn sprite. Scale units are studs.
+	local function spriteInstance(s,content,kind,w,h,color)
+		local anchor=make("Attachment",s.field,{Name=kind})
+		local board=make("BillboardGui",anchor,{Name="Brush",Adornee=anchor,AlwaysOnTop=false,
+			Size=UDim2.fromScale(w,h),LightInfluence=0,MaxDistance=130})
+		local image=make("ImageLabel",board,{AnchorPoint=Vector2.new(.5,.5),Position=UDim2.fromScale(.5,.5),
+			Size=UDim2.fromScale(1,1),BackgroundTransparency=1,ImageContent=content,ImageColor3=color,ImageTransparency=1})
+		return {anchor=anchor,board=board,image=image,kind=kind}
+	end
+	local function spawn(s,q,base,now,first)
+		local rng=s.rng
+		local fog=q.kind=="mist"
+		local a=rng:NextNumber(0,math.pi*2)
+		local r=rng:NextNumber(fog and 9 or 3,fog and 43 or 25)
+		local h=fog and rng:NextNumber(.18,1.3) or rng:NextNumber(1.7,10)
+		q.origin=base+v3(r*cos(a),h,r*sin(a))
+		q.phase=a q.speed=rng:NextNumber(.74,1.3)
+		q.life=fog and rng:NextNumber(11,19) or rng:NextNumber(5,10)
+		q.born=first and now-q.life*rng:NextNumber(0,.94) or now
+	end
+	local function brushBake(s,p)
+		local fog=s.kind=="RiverMist"
+		s.rng=Random.new(fog and 12771 or 4177)
+		local kind=fog and "mist" or p.brush
+		local texture=spriteTexture(s,kind,fog and 192 or 80,fog and 64 or 80)
+		local star=not fog and spriteTexture(s,"star",56,56)
+		s.field=plane(root(s,fog and "Veil" or "Petals"),"Origin",v3(1,1,1))
+		s.motes={}
+		local count=fog and (V.light and 9 or 17) or (V.light and 31 or 68)
+		for j=1,count do
+			local light=not fog and j%3==0
+			local w=fog and s.rng:NextNumber(19,38) or s.rng:NextNumber(.22,.55)
+			if kind=="wing" and not light then w*=1.6 end
+			local hue=fog and p.mist or light and p.dust or rgb(255,255,255)
+			s.motes[j]=spriteInstance(s,light and star or texture,light and "star" or kind,w,fog and w*.18 or w,hue)
+			if j%10==0 then coroutine.yield() end
 		end
-		for _,q in s.clouds do q.d.Position=UDim2.fromOffset(q.x+48*math.sin(now*.047+q.t),q.y) end
-		for _,q in s.twinkle do q.d.BackgroundTransparency=math.clamp(q.a+.16*math.sin(now*1.65+q.t),0,1) end
 	end
-	local function curve(a,b,c,d)
-		local k=NumberSequenceKeypoint.new
-		return NumberSequence.new({k(0,a),k(.23,b),k(.72,c),k(1,d)})
-	end
-	local function layer(part,props)
-		local e=make("ParticleEmitter",part,props)
-		e:Emit(math.ceil(e.Rate*1.5))
-	end
-	function V.WorldFX(s,c,now,p)
-		if not s.root then
-			s.field=plane(root(s,"Motes"),"Fireflies",v3(56,19,56))
-			s.field.Position=v3(c.sim.x,c.sim.y+2,c.sim.z)*STUDS
-			local rate=V.light and 5 or 12
-			layer(s.field,{Texture="rbxasset://textures/particles/sparkles_main.dds",Rate=rate,
-				Color=ColorSequence.new(rgb(255,250,231),p.dust),LightEmission=.86,LightInfluence=0,
-				Speed=NumberRange.new(.32,1.3),Lifetime=NumberRange.new(4,8),SpreadAngle=Vector2.new(72,72),
-				Rotation=NumberRange.new(-180,180),RotSpeed=NumberRange.new(-27,27),Acceleration=v3(.09,.06,.02),
-				Size=curve(.04,.44,.28,0),Transparency=curve(1,.08,.42,1)})
-			layer(s.field,{Texture="rbxasset://textures/particles/smoke_main.dds",Rate=rate*1.6,
-				Color=ColorSequence.new(p.dust,rgb(255,250,239)),LightEmission=1,LightInfluence=0,
-				Speed=NumberRange.new(.23,.72),Lifetime=NumberRange.new(5,9),SpreadAngle=Vector2.new(95,95),
-				Size=curve(.01,.17,.1,0),Transparency=curve(1,.22,.33,1),Acceleration=v3(.07,.04,-.05)})
-		end
-		s.field.Position=v3(c.sim.x,c.sim.y+2,c.sim.z)*STUDS
-	end
-	function V.RiverMist(s,c,now,p)
-		if not s.root then
-			root(s,"Mist")
-			s.banks={}
-			for i=1,2 do
-				local span=i==1 and 54 or 98
-				local field=plane(s.root,"Bank"..i,v3(span,.3,span))
-				s.banks[i]=field
-				field.Position=v3(c.sim.x,c.sim.y+.22*i,c.sim.z)*STUDS
-				layer(field,{Texture="rbxasset://textures/particles/smoke_main.dds",Rate=(V.light and 2 or 4)/i,
-					Speed=NumberRange.new(.04,.11),Lifetime=NumberRange.new(8,13),LightInfluence=.25,LightEmission=.07,
-					Color=ColorSequence.new(p.mist,rgb(241,245,249)),Acceleration=v3(.11,.009,.038),
-					Rotation=NumberRange.new(-9,9),RotSpeed=NumberRange.new(-1.3,1.3),
-					Size=curve(3*i,8*i,11*i,15*i),Squash=NumberSequence.new(.69),
-					Transparency=curve(1,.89,.94,1)})
+	local function drift(s,c,now,p)
+		bake(s,p,brushBake)
+		if not s.ready or now<(s.next or 0) then return end
+		s.next=now+(V.light and 1/30 or 1/60)
+		local base=v3(c.sim.x,c.sim.y,c.sim.z)*STUDS
+		local cam=s.cam.CFrame.Position
+		s.field.Position=base
+		for _,q in s.motes do
+			if not q.born or now>=q.born+q.life or (q.origin-base).Magnitude>58 then
+				spawn(s,q,base,now,not q.born)
 			end
+			local age=now-q.born
+			local t=age/q.life
+			local a=q.phase
+			local f=age*q.speed+a
+			local delta,roll,alpha
+			local fade=smooth(min(t,1-t)*5)
+			if q.kind=="mist" then
+				delta=v3(age*.56,.09*sin(f*.52),1.6*sin(f*.26))
+				roll=1.8*sin(f*.24)
+				alpha=.35*fade
+			elseif q.kind=="wing" then
+				delta=v3(2.6*sin(f*1.25),.57*cos(f*1.9)+.24*sin(f*4),1.85*cos(f*.85))
+				q.image.Size=UDim2.fromScale(.22+.78*abs(cos(f*8)),1)
+				roll=sin(f*1.9)*24
+				alpha=.98*fade
+			elseif q.kind=="star" then
+				delta=v3(.72*sin(f),age*.36,.8*cos(f*.64))
+				roll=f*31
+				alpha=fade*(.54+.43*sin(f*2.7))
+			else
+				delta=v3(age*.52+1.6*sin(f*1.3),2.7-age*.79+.37*sin(2*f),1.45*cos(f*.82))
+				q.image.Size=UDim2.fromScale(.25+.75*abs(cos(f*1.63)),1)
+				roll=67*sin(f)+age*32
+				alpha=.96*fade
+			end
+			local world=q.origin+delta
+			local distance=(world-cam).Magnitude
+			local near=q.kind=="mist" and 7 or 2
+			q.anchor.Position=world-base
+			q.image.Rotation=roll
+			q.image.ImageTransparency=1-alpha*smooth((distance-near)/near)
 		end
-		for i,field in s.banks do field.Position=v3(c.sim.x,c.sim.y+.22*i,c.sim.z)*STUDS end
-		local function native(key)
-			local record=s.changed[lighting] and s.changed[lighting][key]
-			if record and lighting[key]==record.last then return record.old end
-			return lighting[key]
-		end
-		local far=native("FogEnd")
+	end
+	V.WorldFX=drift
+	function V.RiverMist(s,c,now,p)
+		drift(s,c,now,p)
+		if not s.ready then return end
+		local record=s.changed[lighting] and s.changed[lighting].FogEnd
+		local far=record and lighting.FogEnd==record.last and record.old or lighting.FogEnd
 		if far>STUDS*10 then
 			set(s,lighting,"FogColor",p.mist)
 			set(s,lighting,"FogStart",math.min(far*.18,STUDS*7))
 			set(s,lighting,"FogEnd",math.min(far,STUDS*56))
 		else
-			restore(s,true)
+			restore(s)
 		end
-	end
-	-- CanQuery is false on the terrain. Test a short padded segment in each part's local axes.
-	local function slab(x,d,w,lo,hi)
-		if math.abs(d)<1e-6 then
-			if math.abs(x)>w then return 1,0 end
-			return lo,hi
-		end
-		local a,b=(-w-x)/d,(w-x)/d
-		return math.max(lo,math.min(a,b)),math.min(hi,math.max(a,b))
-	end
-	local function intersects(part,origin,delta)
-		local cf=part.CFrame
-		local a,d=cf:PointToObjectSpace(origin),cf:VectorToObjectSpace(delta)
-		local h=part.Size*.5
-		local lo,hi=slab(a.X,d.X,h.X+.73,0,1)
-		if lo>hi then return false end
-		lo,hi=slab(a.Y,d.Y,h.Y+.73,lo,hi)
-		if lo>hi then return false end
-		lo,hi=slab(a.Z,d.Z,h.Z+.73,lo,hi)
-		return lo<=hi
-	end
-	local function nearby(s,world,eye,r,now)
-		-- Parts mode parents P<sectionY> directly to MCWorld, mesh mode uses <cx>,<cz>.
-		local size=cfg.section*STUDS
-		local function within(x,z)
-			return math.abs((x+.5)*size-eye.X)<=r+size*.5 and math.abs((z+.5)*size-eye.Z)<=r+size*.5
-		end
-		local parts={}
-		local function add(obj)
-			if not obj:IsA("BasePart") then return end
-			local p,h=obj.Position,obj.Size*.5
-			if math.abs(p.Y-eye.Y)<=r+h.Y and math.abs(p.X-eye.X)<=r+h.X and math.abs(p.Z-eye.Z)<=r+h.Z then
-				parts[#parts+1]=obj
-			end
-		end
-		s.centres=s.centres or setmetatable({},{__mode="k"})
-		for _,node in world:GetChildren() do
-			if node:IsA("BasePart") then add(node) continue end
-			if not node:IsA("Folder") then continue end
-			local x,z=node.Name:match("^(-?%d+),(-?%d+)$")
-			if x then
-				if not within(tonumber(x),tonumber(z)) then continue end
-			else
-				local y=tonumber(node.Name:match("^P(-?%d+)$") or "")
-				if not y or math.abs((y+.5)*size-eye.Y)>r+size*.5 then continue end
-				local p=s.centres[node]
-				if not p then
-					local sample=node:FindFirstChildWhichIsA("BasePart",true)
-					if not sample then continue end
-					p=sample.Position
-					s.centres[node]=p
-				end
-				if not within(math.floor(p.X/size),math.floor(p.Z/size)) then continue end
-			end
-			for _,obj in node:GetDescendants() do add(obj) end
-		end
-		s.parts,s.anchor,s.worldRoot,s.refresh=parts,eye,world,now+.36
 	end
 	local function finite(x)
 		return type(x)=="number" and x==x and math.abs(x)<1e8
-	end
-	function V.WallView(s,c,now)
-		if (c.cameraMode~=cfg.back and c.cameraMode~=cfg.front) or c.sleepYaw or c.frozen or c.uiBlocked
-			or State.Fly or not Panel.focused or type(c.eyePos)~="function" then V.drop("WallView") return end
-		local x,y,z=c:eyePos()
-		local dist=c.vehicle and c.vehicle.cameraDistance
-		if not dist and attr and type(attr.value)=="function" and type(attr.of)=="function" then
-			dist=attr.value(attr.of(LP),cfg.attribute,cfg.distance)
-		end
-		dist=dist or cfg.distance
-		if not (finite(x) and finite(y) and finite(z) and finite(dist) and dist>0 and dist<=32) then V.drop("WallView") return end
-		local eye=v3(x,y,z)*STUDS
-		local cf=s.cam.CFrame
-		local look=cf.LookVector
-		local start=eye-look*(dist*STUDS)
-		local old=s.changed[s.cam]
-		if (cf.Position-eye).Magnitude<dist*STUDS-.001 or (old and old.CFrame and old.CFrame.last==cf) then
-			set(s,s.cam,"CFrame",cf+(start-cf.Position))
-		elseif old then s.changed[s.cam]=nil end
-		if now<(s.next or 0) and s.mode==c.cameraMode then return end
-		s.mode=c.cameraMode
-		s.next=now+(V.light and .065 or .033)
-		s.tick+=1
-		if s.changed[s.cam] then s.changed[s.cam].CFrame.tick=s.tick end
-		local world=workspace:FindFirstChild(cfg.world)
-		if world then
-			local reach=math.max(dist,7)*STUDS+STUDS*3
-			if s.worldRoot~=world or now>=s.refresh or (eye-s.anchor).Magnitude>STUDS*2 or s.dist~=dist then
-				nearby(s,world,eye,reach,now)
-				s.dist=dist
-			end
-			local delta=look*((dist+7)*STUDS)
-			for _,part in s.parts do
-				if not part.Parent or not part:IsDescendantOf(world) or not intersects(part,start,delta) then continue end
-				set(s,part,"LocalTransparencyModifier",1)
-				for _,child in part:GetChildren() do
-					if child:IsA("Decal") or child:IsA("Texture") then set(s,child,"Transparency",1)
-					elseif child:IsA("SurfaceGui") then set(s,child,"Enabled",false) end
-				end
-			end
-		end
-		restore(s,false)
 	end
 	local function update(s,c,now,p,k)
 		if k=="RiverMist" then
@@ -5168,7 +5256,7 @@ do
 		V[k](s,c,now,p)
 	end
 	function V.step(now)
-		if not (State.WallView or State.ShaderSky or State.RiverMist or State.WorldFX) then return end
+		if not (State.ShaderSky or State.RiverMist or State.WorldFX) then return end
 		local cam,c=workspace.CurrentCamera,ctl
 		if not cam or not ctlValid(c) or LP:GetAttribute("MC_Dead")==true or not (finite(c.sim.x) and finite(c.sim.y) and finite(c.sim.z)) then
 			V.reset() return
@@ -5178,9 +5266,8 @@ do
 			local s=V.live[k]
 			if s and (not State[k] or s.cam~=cam or s.world~=c.world or s.dim~=dim) then V.drop(k) s=nil end
 			if not State[k] then continue end
-			if k=="WallView" and c.cameraMode~=cfg.back and c.cameraMode~=cfg.front then V.drop(k) continue end
 			if not s then
-				s={cam=cam,world=c.world,dim=dim,changed={},effects={},tick=0}
+				s={cam=cam,world=c.world,dim=dim,changed={},effects={},images={},kind=k}
 				V.live[k]=s
 			end
 			if not Panel.guard(k,update,s,c,now,V.themes[V.theme],k) then
@@ -5191,6 +5278,9 @@ do
 		end
 	end
 end
+
+Visuals.init()
+Visuals.init=nil
 
 local function setFlag(k, on)
 	if destroyed then
@@ -5896,7 +5986,7 @@ local function buildGui()
 	label(main,77,5,108,52,"LUCID",26,bright,false,bold)
 	box(main,189,12,1,356,rule)
 	local pages,tabs,page={},{},nil
-	local titles={AutoTotem="Auto Totem",Visuals="Визуалы",WorldFX="Светлячки",RiverMist="Утренний туман",ShaderSky="Shader Sky",WallView="F5 · сквозь стены",Farm="Добыча",Protection="Защита",World="Мир",ESP="Блок ESP",Combat="PvP",ESPColor="Цвет подсветки",Settings="Настройки",Maps="Карты",Unload="Выход",
+	local titles={AutoTotem="Auto Totem",Visuals="Визуалы",WorldFX="Частицы мира",RiverMist="Утренний туман",ShaderSky="Shader Sky",Farm="Добыча",Protection="Защита",World="Мир",ESP="Блок ESP",Combat="PvP",ESPColor="Цвет подсветки",Settings="Настройки",Maps="Карты",Unload="Выход",
 		Mine="Авто-майн",Netherite="Авто-незерит",Chorus="Хорус",Craft="Автокрафт",Sell="Автопродажа",Fly="Horizon",Path="Маршрут",Xray="X-Ray",Eat="Автоеда",AntiDie="Anti Die",StorageESP="Подсветка блоков",ESPTracers="Трассеры",ESPChest="Сундуки",ESPBarrel="Бочки",ESPEnderChest="Эндер-сундуки",KillAura="Kill Aura",SilentAim="Silent Aim",AuraFast="Быстрый КД",PlayerESP="Player ESP",PlayerNames="Неймтеги",PlayerBoxes="Боксы"}
 	local heading=label(main,211,4,246,52,"Добыча",25,bright,false,bold)
 	local function selectPage(name)
@@ -5986,13 +6076,14 @@ local function buildGui()
 	local hand=label(pages.Protection,2,214,284,32,"",15,muted)
 	do
 		local p=pages.Visuals
-		local preset,quality
+		local preset,quality,brush,skyNote
 		local function update()
 			local t=Visuals.themes[Visuals.theme]
 			preset.Text=t.name.."   ›"
 			preset.TextColor3=t.dust
 			quality.Text=Visuals.light and "Лёгкий" or "Детально"
-			Visuals.restyle()
+			Visuals.reset()
+			if brush then brush.Text=t.detail end
 		end
 		preset=button(p,0,3,169,41,"",sub,accent,function()
 			Visuals.theme=Visuals.theme%#Visuals.themes+1
@@ -6004,11 +6095,18 @@ local function buildGui()
 			update()
 		end)
 		quality.Name="EffectQuality"
+		skyNote=toggle(p,"ShaderSky",51,66,"Панорамное небо")
+		brush=toggle(p,"WorldFX",117,66,"Частицы")
+		toggle(p,"RiverMist",183,66,"Туман у земли")
 		update()
-		toggle(p,"ShaderSky",52,49)
-		toggle(p,"WorldFX",101,49)
-		toggle(p,"RiverMist",150,49)
-		toggle(p,"WallView",199,49)
+		function Panel.skyInfo()
+			local s=Visuals.live.ShaderSky
+			local msg="Панорамное небо"
+			if s and s.lowMemory then msg="Мало памяти · упрощённое небо"
+			elseif s and s.progress then msg="Прорисовка  "..s.progress.."%"
+			elseif s and s.ready then msg=Visuals.themes[Visuals.theme].name.."  ·  360°" end
+			if skyNote.Text~=msg then skyNote.Text=msg end
+		end
 	end
 	toggle(pages.World,"Xray",0,49)
 	toggle(pages.World,"Path",49,49)
@@ -6279,6 +6377,7 @@ local function buildGui()
 		local frameRate=math.round(frames/elapsed)
 		elapsed,frames=0,0
 		Panel.guard("status",function()
+			Panel.skyInfo()
 			fps.Text=frameRate.." FPS"
 			badge.Visible=not mapRoot.Enabled and not menuIsOpen() and not (ui and ui.screen)
 			local statusText=Panel.lastStatus or "Ожидание"
