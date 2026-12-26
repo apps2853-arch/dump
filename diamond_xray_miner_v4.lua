@@ -1,6 +1,8 @@
 --!nocheck
 --[[
-	LUCID • Miner v28 Classic | Luau | diamond_xray_miner_v4.lua (v27, 992d8f24)
+	LUCID • Miner v30 Classic | Luau | основа: v29 Classic
+	Netherite: резкое наведение на видимую грань, проверка Interaction.pick перед атакой, восстановление после зацикливания.
+	Crystal Aura и Anchor Aura: штатные взаимодействия, подтверждения BlockUpdate/Entities/InvSet; серверное принятие не проверено.
 	Netherite: навигация v20, короткие отрезки, частичные пути к руде, Y=0..25; актуальные визуалы и прочие функции.
 	Авторские текстуры неба, частиц и тумана. Настройки эффектов изначально выключены.
 	Авто-майн и авто-незерит продолжают тоннель на текущей высоте без разворотов по таймеру.
@@ -37,6 +39,8 @@ local CONFIG = {
 		hex={ESPChest="#FFB941",ESPBarrel="#5ADC96",ESPEnderChest="#B96EFF"}},
 	PlayerESP = {radius=96,maxMarkers=64,freshness=4,color=Color3.fromRGB(255,215,128)},
 	Aura = {maxReach=6,freshness=1.2,planFreshness=.3,replyWindow=1.5,fastCharge=.92,syncFreshness=.12,syncAngle=8,syncMove=.45}, -- local settings; fastCharge is not a measured server critical threshold
+	-- ExplosiveAura: local planning bounds and wait limits, not server constants.
+	Explosives = {targetRange=6,targetFollow=3.5,selfDistance=3,maxReach=6,maxCandidates=24,scanInterval=.35,slotDelay=.15,timeout=5,cycleTimeout=45,cooldown=.65,unconfirmedTtl=30},
 	GravelSettleSec = .35,
 	ScanInterval = 1.0,
 	ScanBudgetMs = 3,
@@ -65,12 +69,12 @@ local CONFIG = {
 	-- Прицел и копка
 	TurnRate = 540, -- градусов в секунду
 	AimToleranceDeg = 4,
-	MineYawRate = 315, MinePitchRate = 190, MineResponse = 20, -- градусы/с, градусы/с, 1/с
 	FirstScanWait = 0.65,
 	NetherScanInterval = 0.45, NetherTunnel = 16, NetherRetry = 3,
 	NetherForwardLook=64, NetherLoadWait=2.5, NetherVerticalNodes=600,
 	NetherNearRadius=4,NetherNearInterval=.15,NetherEscapeNodes=128,
 	NetherOreNodes=2400, NetherOreThink=.9, NetherPlanWeight=8, NetherStall=2.8, NetherOreStall=4.5, NetherGravelWait=1.2, NetherBlockRetry=.25,
+	NetherProgressTimeout=8, NetherRecoverTtl=12, NetherAimFreshness=.3, NetherCacheSweep=10, -- local time limits, not server constants
 	-- Dump_121052588875852: Survival.Inventory.click, UI.Screens, Combat, UI.UIRoot.
 	-- Порог лечения и задержки выбраны локально.
 	Rescue = {lowHp=10, offhand=45, swapButton=40, swapType=2, totem="totem_of_undying", turnAfter=2.5},
@@ -388,7 +392,7 @@ end
 ---------------------------------------------------------------------------
 -- Состояние, ввод, интерфейс
 ---------------------------------------------------------------------------
-local State = { Xray = false, Mine = false, Sell = true, AntiDie = false, AutoTotem=false, ShaderSky=false, RiverMist=false, WorldFX=false, Eat = false, Craft = false, Chorus = false, Netherite = false, Fly = false, Path = CONFIG.ShowPath, StorageESP=false, ESPTracers=false, ESPChest=true, ESPBarrel=true, ESPEnderChest=true, KillAura=false, SilentAim=true, AuraFast=true, PlayerESP=false, PlayerNames=true, PlayerBoxes=true }
+local State = { Xray = false, Mine = false, Sell = true, AntiDie = false, AutoTotem=false, ShaderSky=false, RiverMist=false, WorldFX=false, Eat = false, Craft = false, Chorus = false, Netherite = false, Fly = false, Path = CONFIG.ShowPath, StorageESP=false, ESPTracers=false, ESPChest=true, ESPBarrel=true, ESPEnderChest=true, KillAura=false, SilentAim=true, AuraFast=true, CrystalAura=false, AnchorAura=false, PlayerESP=false, PlayerNames=true, PlayerBoxes=true }
 local connections = {}
 local destroyed = false
 local gui, statusLabel, buttons = nil, nil, {}
@@ -422,6 +426,7 @@ local function setAttack(want)
 		Panel.attackOwner=inter
 		key("key.attack",true)
 	else
+		Panel.digAim=nil
 		key("key.attack",false)
 		-- Interaction.InputEnded leaves leftHeld set in toggle-attack mode.
 		-- Release only the attack initiated by this script.
@@ -1713,28 +1718,22 @@ local function aimAt(c, tx, ty, tz, dt, holdPitch)
 	local dx, dy, dz = tx - ex, ty - ey, tz - ez
 	local h = math.sqrt(dx * dx + dz * dz)
 	-- Controller.lookVec: dir = (-sin(yaw)cos(p), -sin(p), cos(yaw)cos(p))
-	local yawT = h > 0.05 and math.deg(math.atan2(-dx, dz)) or c.yaw
+	local direct=State.Netherite and inNether() and not holdPitch
+	local yawT = h > (direct and 1e-6 or 0.05) and math.deg(math.atan2(-dx, dz)) or c.yaw
 	local pitchT = math.deg(-math.atan2(dy, math.max(h, 1e-4)))
-	local smooth=State.Netherite and inNether()
-	if smooth and holdPitch then pitchT=c.pitch end
 	local blocked=Gaze.blocked(yawT,pitchT)
 	if blocked then pitchT=Gaze.safePitch(yawT) or c.pitch end
 	local dyaw = ((yawT - c.yaw + 180) % 360) - 180
 	local dpitch = pitchT - c.pitch
 	local maxStep = CONFIG.TurnRate * math.max(dt, 1 / 120)
 	local yawStep,pitchStep=math.clamp(dyaw,-maxStep,maxStep),math.clamp(dpitch,-maxStep,maxStep)
-	if smooth then
-		local t=math.clamp(dt,0,0.05)
-		local alpha=1-math.exp(-CONFIG.MineResponse*t)
-		yawStep=math.clamp(dyaw*alpha,-CONFIG.MineYawRate*t,CONFIG.MineYawRate*t)
-		pitchStep=math.clamp(dpitch*alpha,-CONFIG.MinePitchRate*t,CONFIG.MinePitchRate*t)
-	end
+	if direct then yawStep,pitchStep=dyaw,dpitch end
 	c.yaw+=yawStep
 	c.pitch=math.clamp(c.pitch+pitchStep,-90,90)
 	local diverted=Gaze.avoid(c)
 	local tol = CONFIG.AimToleranceDeg
-	local yawOk = h < 0.3 or math.abs(dyaw) <= tol
-	return not blocked and not diverted and yawOk and math.abs(dpitch) <= tol, dyaw, dpitch, blocked or diverted
+	local yawOk = direct or h < 0.3 or math.abs(dyaw) <= tol
+	return not blocked and not diverted and yawOk and (direct or math.abs(dpitch) <= tol), dyaw, dpitch, blocked or diverted
 end
 
 local function releaseMove()
@@ -1770,6 +1769,10 @@ function Nav.setGoal(goal)
 	Nav.goal = goal
 	Nav.path, Nav.plan, Nav.partial, Nav.giveUp = nil, nil, false, false
 	Nav.moveAt = os.clock()
+	if Depth.active() then
+		Nav.i,Nav.stepAt=1,Nav.moveAt
+		if ctl and ctl.sim then Nav.markX,Nav.markY,Nav.markZ=ctl.sim.x,ctl.sim.y,ctl.sim.z end
+	end
 	Nav.invalidReason=nil
 	Nav.nextPlanAt = 0
 	Nav.reroutes = {}
@@ -1881,7 +1884,7 @@ local Dig = { key = nil, since = 0, lastActive = 0, alt = 1, mismatchSince = nil
 
 local function digReset()
 	Dig.attempt=0
-	Dig.progressAt=nil
+	Dig.progressAt,Dig.point,Panel.digAim=nil,nil,nil
 	Dig.key, Dig.override, Dig.mismatchSince, Dig.altRot, Dig.stalls, Dig.progress, Dig.id = nil, nil, nil, 0, 0, nil, nil
 end
 
@@ -1930,6 +1933,78 @@ function Retry.poll(now)
 		end
 	end
 end
+
+-- Dump_121052588875852: Controller.look prefers TouchHud's c.aim over
+-- yaw/pitch; Interaction.frame refreshes target AFTER Controller.frame/onTick.
+-- During owned Netherite digging, use the actual native ray rather than the
+-- previous rendered target. Do not retain or restore a stale touch ray.
+;(function()
+	local function same(hit,x,y,z,id)
+		return type(hit)=="table" and hit.x==x and hit.y==y and hit.z==z and hit.id==id
+	end
+	function Dig.pick(c,x,y,z,id)
+		if not interValid(inter) or type(inter.pick)~="function" then return false,nil end
+		c.aim=nil
+		local hit=inter:pick()
+		-- Native Interaction.tick consumes target from the preceding frame.
+		local matched=same(hit,x,y,z,id)
+		inter.target=matched and hit or nil
+		return matched,hit
+	end
+	function Dig.choosePoint(c,x,y,z,id,now)
+		local ex,ey,ez=c:eyePos()
+		local p=Dig.point
+		if p and p.id==id and p.x==x and p.y==y and p.z==z and p.alt==Dig.alt and now-p.at<.3
+			and (ex-p.ex)^2+(ey-p.ey)^2+(ez-p.ez)^2<.04 then return p.ax,p.ay,p.az end
+		local reach=interValid(inter) and type(inter.reach)=="function" and inter:reach()
+		if type(reach)~="number" or reach<=0 or reach~=reach or not BlockRaycast or type(BlockRaycast.cast)~="function" then return end
+		local function sample(ox,oy,oz)
+			local ax,ay,az=x+ox,y+oy,z+oz
+			local dx,dy,dz=ax-ex,ay-ey,az-ez
+			local d=math.sqrt(dx*dx+dy*dy+dz*dz)
+			if d<1e-5 or d>reach+.75 then return end
+			local ux,uy,uz=dx/d,dy/d,dz/d
+			if Gaze.risky(ux,uy,uz) then return end
+			local hit=BlockRaycast.cast(c.world,ex,ey,ez,ux,uy,uz,reach,nil,false)
+			if same(hit,x,y,z,id) then return ax,ay,az end
+		end
+		-- Aiming at the joint (feetY+1.1) frequently selects the wrong block.
+		-- Aim at the centre, then test actual visible face/interior samples.
+		-- For overhead blocks the upper half is useful when the lower edge is occluded.
+		local ys=y>=floor(c.sim.y+1e-4)+1 and {.72,.5,.18} or {.5,.72,.18}
+		local offsets={{.5,.5},{.18,.5},{.82,.5},{.5,.18},{.5,.82},{.18,.18},{.18,.82},{.82,.18},{.82,.82}}
+		local ax,ay,az
+		for j=1,#ys do
+			for i=1,#offsets do
+				local o=offsets[(i+Dig.alt-2)%#offsets+1]
+				ax,ay,az=sample(o[1],ys[j],o[2])
+				if ax then break end
+			end
+			if ax then break end
+		end
+		if ax then Dig.point={id=id,x=x,y=y,z=z,alt=Dig.alt,at=now,ex=ex,ey=ey,ez=ez,ax=ax,ay=ay,az=az} end
+		return ax,ay,az
+	end
+	function Dig.sync(c,input)
+		local a=Panel.digAim
+		if not a then return end
+		local now=os.clock()
+		if destroyed or not Panel.focused or c~=ctl or c~=a.owner or c.world~=a.world or not Depth.active() or State.Fly
+			or not interValid(inter) or inter~=a.actor or inter.enabled==false or c.frozen or c.uiBlocked or c.vehicle or c.sleepYaw
+			or menuIsOpen() or InventoryClient.carried or (ui and (ui.screen or ui.container or ui.chat and ui.chat.isOpen)) or UserInputService:GetFocusedTextBox()
+			or LP:GetAttribute("MC_Dead")==true or now-a.at>CONFIG.NetherAimFreshness
+			or selectedHotbarSlot()~=a.slot or not world_isLoaded(c.world,a.x,a.z) or c.world:getBlock(a.x,a.y,a.z)~=a.id
+			or not Depth.canDig(c,a.x,a.y,a.z) or dangerNearLive(c.world,a.x,a.y,a.z) then
+			if inter==a.actor and Panel.attackOwner==inter then inter.target=nil end
+			setAttack(false) return
+		end
+		local _,_,_,diverted=aimAt(c,a.ax,a.ay,a.az,0)
+		if diverted then inter.target=nil setAttack(false) return end
+		local matched=Dig.pick(c,a.x,a.y,a.z,a.id)
+		if not matched or Entities and type(Entities.targeted)=="function" and Entities.targeted() then inter.target=nil setAttack(false) return end
+		input.yaw,input.pitch=c.yaw,c.pitch
+	end
+end)()
 
 -- Ломает клетку (bx,by,bz). Возвращает "digging" | "done" | "unsafe" | "stalled".
 -- Прицел сверяется с реальной целью игры (Interaction.target), а не с собственным расчётом:
@@ -1997,6 +2072,7 @@ local function digCell(c, dt, bx, by, bz, escaping)
 	local blockId=world:getBlock(tx,ty,tz)
 	if Dig.key ~= k or Dig.id~=blockId then
 		Dig.id=blockId
+		Dig.progressAt,Dig.point,Panel.digAim=nil,nil,nil
 		Dig.attempt=0
 		Dig.key, Dig.since, Dig.lastActive, Dig.alt, Dig.progress = k, now, now, 1, nil
 		Dig.mismatchSince, Dig.altRot, Dig.stalls = nil, 0, 0
@@ -2027,32 +2103,23 @@ local function digCell(c, dt, bx, by, bz, escaping)
 	local t = inter and rawget(inter,"target")
 	local match=type(t)=="table" and t.x==tx and t.y==ty and t.z==tz
 	local aimed,diverted=false,false
-	local smooth=State.Netherite and inNether() and Dig.tool=="pickaxe"
-	-- Keep the current ray while Interaction still reports the requested block.
-	if smooth and match then
-		diverted=Gaze.avoid(c)
-	else
-		local off=ALT[Dig.alt]
-		local ax,ay,az=tx+.5+off[1],ty+.5+off[2],tz+.5+off[3]
-		if smooth and Dig.alt==1 and not Dig.override then
-			local x,y,z=curCell(c)
-			if math.abs(x-tx)+math.abs(z-tz)==1 and (ty==y or ty==y+1) then
-				-- Aim either side of the joint between the two tunnel blocks.
-				ay=y+1+(ty==y and -.10 or .10)
-				if ty==y and not isPassable(clsLive(world,tx,y+1,tz)) then
-					ax,ay,az=ax+(x-tx)*.48,y+.60,az+(z-tz)*.48
-				end
-			end
-		end
-		local yawError,pitchError
-		aimed,yawError,pitchError,diverted=aimAt(c,ax,ay,az,dt)
+	local direct=State.Netherite and inNether()
+	local off=ALT[Dig.alt]
+	local ax,ay,az=tx+.5+off[1],ty+.5+off[2],tz+.5+off[3]
+	if direct then
+		local px,py,pz=Dig.choosePoint(c,tx,ty,tz,blockId,now)
+		if px then ax,ay,az=px,py,pz end
+		c.aim=nil
 	end
+	local yawError,pitchError
+	aimed,yawError,pitchError,diverted=aimAt(c,ax,ay,az,dt)
+	if direct and not diverted then match,t=Dig.pick(c,tx,ty,tz,blockId) end
 	if diverted then
 		setAttack(false)
 		if os.clock()-Dig.since>CONFIG.DigStallSec then return "stalled" end
 		return "digging"
 	end
-	if not inter then match=aimed end
+	if not inter and not direct then match=aimed end
 	-- Interaction.tick: если в прицеле ближе блока стоит сущность (моб, предмет), блок не ломается совсем
 	local entityBlocks = false
 	if match and Entities and type(Entities.targeted) == "function" then
@@ -2060,11 +2127,7 @@ local function digCell(c, dt, bx, by, bz, escaping)
 		if okE and ent ~= nil then
 			entityBlocks = true
 			match = false
-			if smooth then
-				aimed=true
-				local off=ALT[Dig.alt]
-				aimAt(c,tx+.5+off[1],ty+.5+off[2],tz+.5+off[3],dt)
-			end
+			if direct then aimed=true end
 		end
 	end
 
@@ -2072,7 +2135,7 @@ local function digCell(c, dt, bx, by, bz, escaping)
 		if not Dig.mismatchSince then
 			Dig.mismatchSince = now
 		end
-		if now - Dig.mismatchSince > (smooth and 0.28 or 0.5) then
+		if now - Dig.mismatchSince > (direct and 0.28 or 0.5) then
 			Dig.alt = Dig.alt % #ALT + 1
 			Dig.mismatchSince = now
 			Dig.altRot += 1
@@ -2110,6 +2173,9 @@ local function digCell(c, dt, bx, by, bz, escaping)
 			end
 			p.at=now
 		end
+	end
+	if direct and match and not escaping then
+		Panel.digAim={owner=c,actor=inter,world=world,x=tx,y=ty,z=tz,id=blockId,ax=ax,ay=ay,az=az,slot=selectedHotbarSlot(),at=now}
 	end
 	setAttack(match == true)
 
@@ -4454,6 +4520,10 @@ end
 
 function Flight.input(c,input)
 	Gaze.guard(c,input)
+	if Panel.digAim then
+		local ok,why=pcall(Dig.sync,c,input)
+		if not ok then setAttack(false) Panel.guard("Netherite ray",function() error(why) end) end
+	end
 	if not State.Fly or c~=ctl or c.sim~=Flight.sim then return end
 	if not Panel.focused and not Flight.localMode then return end
 	if Flight.wings then return Flight.wingInput(c,input) end
@@ -5314,6 +5384,446 @@ do
 end
 
 -- Dump_121052588875852 / Client.Look, Sky and SkySprites.
+-- Dump_121052588875852: Interaction.useClick/predictPlace, Entities.all/raycast,
+-- Main.BlockUpdate, ChunkWire.opened, InventoryClient.InvSet, Dims.info.anchorWorks.
+-- No numeric block IDs or server timings are assumed. All timings below are local limits.
+local ExplosiveAura={note="Выключены",nextAt=0,charges=2,confirmed=0}
+;(function()
+	local A=ExplosiveAura
+	local cfg=CONFIG.Explosives
+	local Wire=req(Shared,"Runtime","ChunkWire")
+	local Codec=req(Shared,"Runtime","ChunkCodec")
+	local Safezone=req(Shared,"Runtime","Safezone")
+	local Border=req(Shared,"Runtime","Border")
+	local ids={obsidian=BlockRegistry.tryId("obsidian"),bedrock=BlockRegistry.tryId("bedrock"),respawn_anchor=BlockRegistry.tryId("respawn_anchor")}
+	local function finite(n) return type(n)=="number" and n==n and math.abs(n)<math.huge end
+	local function remote(name)
+		local remotes=MC:FindFirstChild("Remotes")
+		local r=remotes and remotes:FindFirstChild(name)
+		return r and r:IsA("RemoteEvent") and r or nil
+	end
+	local function stackName(s) return type(s)=="table" and finite(s.count) and s.count>0 and normId(s.id) or nil end
+	local function slotName(i) return stackName(InventoryClient.slots[i]) end
+	local function amount(name)
+		local total=0
+		for i=9,44 do local s=InventoryClient.slots[i] if stackName(s)==name then total+=s.count end end
+		return total
+	end
+	local function block(w,x,y,z)
+		if y<MIN_Y or y>MAX_Y or not world_isLoaded(w,x,z) then return nil end
+		return w:getBlock(x,y,z)
+	end
+	local function chargeOf(state)
+		local n=type(state)=="table" and tonumber(state.charges) or 0
+		return finite(n) and n>=0 and n<=4 and n%1==0 and n or nil
+	end
+	local function same(a,x,y,z) return a and a.x==x and a.y==y and a.z==z end
+	local function cellKey(x,y,z) return x..":"..y..":"..z end
+	local function quarantine(c,now)
+		local dim=LP:GetAttribute("MC_Dimension")
+		if A.uncertainWorld~=c.world or A.uncertainDim~=dim then
+			A.uncertainWorld,A.uncertainDim,A.uncertain=c.world,dim,{}
+		end
+		for k,untilAt in A.uncertain do if untilAt<=now then A.uncertain[k]=nil end end
+		return A.uncertain
+	end
+	local function allowed(x,z)
+		return not Safezone.clientContains(x,z) and Border.blockOk(Border.get(Border.clientDim()),x,z)
+	end
+	function A.available(mode)
+		return PlayerTools.available() and type(ControllerClass.others)=="table" and type(BlockRaycast)=="table" and type(BlockRaycast.cast)=="function"
+			and type(BlockRaycast.FACE_NORMALS)=="table" and type(BlockRules)=="table" and type(BlockRules.placement)=="function"
+			and type(Entities)=="table" and type(Entities.all)=="function" and type(Entities.raycast)=="function" and type(Entities.targeted)=="function"
+			and type(Wire)=="table" and type(Wire.opened)=="function" and type(Codec)=="table" and type(Codec.decodeProps)=="function"
+			and type(Safezone)=="table" and type(Safezone.clientContains)=="function" and type(Border)=="table" and type(Border.blockOk)=="function" and type(Border.get)=="function" and type(Border.clientDim)=="function"
+			and remote("BlockUpdate")~=nil and remote("InvSet")~=nil
+			and (mode=="CrystalAura" and ids.obsidian~=nil and remote("EntityInteract")~=nil or mode=="AnchorAura" and ids.respawn_anchor~=nil and type(Dims)=="table" and type(Dims.info)=="table")
+	end
+	function A.canAct(c)
+		local hp=LP:GetAttribute("MC_Health")
+		return c and PlayerTools.canAct(c) and not c.sim.crouching and LP:GetAttribute("MC_Blocking")~=true
+			and (not finite(hp) or hp>CONFIG.Rescue.lowHp) and not Rescue.inLava(c)
+			and type(inter.pick)=="function" and type(inter.placeTarget)=="function" and type(inter.reach)=="function"
+			and allowed(c.sim.x,c.sim.z)
+	end
+	function A.dimensionOK(mode)
+		if mode~="AnchorAura" then return true end
+		local info=Dims and Dims.info and Dims.info[LP:GetAttribute("MC_Dimension")]
+		return info~=nil and info.anchorWorks==false
+	end
+	function A.reset(note,now,restore)
+		local t=A.job
+		A.job=nil
+		if t then
+			if t.blockConn then t.blockConn:Disconnect() end
+			if t.invConn then t.invConn:Disconnect() end
+			if restore~=false and t.owner==ctl and ctl and t.world==ctl.world and t.dim==LP:GetAttribute("MC_Dimension")
+				and t.selected and selectedHotbarSlot()==t.selected and Rescue.canAct(ctl) and not Eat.active then
+				selectSlotIndex(t.originalSlot)
+			end
+		end
+		A.note=note or ((State.CrystalAura or State.AnchorAura) and "Ожидание" or "Выключены")
+		if t then A.nextAt=(now or os.clock())+cfg.cooldown end
+	end
+	function A.listen(t)
+		local b,i=remote("BlockUpdate"),remote("InvSet")
+		if not b or not i then return false end
+		t.blockConn=b.OnClientEvent:Connect(function(payload)
+			if A.job~=t or not t.waitBlock or not ctl or t.world~=ctl.world or t.dim~=LP:GetAttribute("MC_Dimension") then return end
+			local ok,rows=pcall(Wire.opened,payload)
+			if not ok or type(rows)~="table" or #rows%5~=0 then return end
+			for j=1,#rows,5 do
+				if same(t,rows[j],rows[j+1],rows[j+2]) and finite(rows[j+3]) and type(rows[j+4])=="string" then
+					local decoded,props=pcall(Codec.decodeProps,rows[j+4])
+					if decoded then t.blockAck={id=rows[j+3],charges=chargeOf(props)} end
+				end
+			end
+		end)
+		t.invConn=i.OnClientEvent:Connect(function(_,rows)
+			if A.job~=t or not t.swap or type(rows)~="table" then return end
+			for _,v in rows do
+				if type(v)=="table" and v[1]==t.swap.dst and stackName(v[2])==t.swap.name and v[2].count==t.swap.count then t.swap.ack=true end
+			end
+		end)
+		return true
+	end
+	local function overlaps(b,x,y,z,w,h)
+		return b[1]<x+w and b[4]>x and b[2]<y+h and b[5]>y and b[3]<z+w and b[6]>z
+	end
+	local function occupied(c,x,y,z,w,h,now)
+		local s=c.sim
+		if overlaps({s.x-.3,s.y,s.z-.3,s.x+.3,s.y+1.8,s.z+.3},x,y,z,w,h) then return true end
+		for id,r in ControllerClass.others do
+			local b=PlayerTools.attackBox(c,id,r,now)
+			if b and overlaps(b,x,y,z,w,h) then return true end
+		end
+		for _,e in Entities.all() do
+			if type(e)=="table" and not e.dead and not e.removed and e.def and e.def.pickable~=false and finite(e.x) and finite(e.y) and finite(e.z) then
+				local ew,eh=e.def.width,e.def.height
+				if finite(ew) and finite(eh) and ew>0 and eh>0 and overlaps({e.x-ew/2,e.y,e.z-ew/2,e.x+ew/2,e.y+eh,e.z+ew/2},x,y,z,w,h) then return true end
+			end
+		end
+		return false
+	end
+	local function direction(c,px,py,pz)
+		local ex,ey,ez=c:eyePos()
+		if not (finite(ex) and finite(ey) and finite(ez)) then return end
+		local dx,dy,dz=px-ex,py-ey,pz-ez
+		local d=math.sqrt(dx*dx+dy*dy+dz*dz)
+		if d<.001 then return end
+		return Vector3.new(dx/d,dy/d,dz/d),ex,ey,ez,d
+	end
+	local function angles(u) return math.deg(math.atan2(-u.X,u.Z)),-math.deg(math.asin(math.clamp(u.Y,-1,1))) end
+	local function cast(c,px,py,pz)
+		local u,ex,ey,ez,d=direction(c,px,py,pz)
+		local reach=inter:reach()
+		if not u or not finite(reach) or reach<=0 or d>math.min(reach,cfg.maxReach)+.05 or Gaze.risky(u.X,u.Y,u.Z) then return end
+		local hit=BlockRaycast.cast(c.world,ex,ey,ez,u.X,u.Y,u.Z,math.min(reach,cfg.maxReach),nil,false)
+		if not hit or not finite(hit.dist) or not allowed(hit.x,hit.z) then return end
+		for i=0,math.ceil(hit.dist*2) do
+			local d=math.min(i/2,hit.dist)
+			if not world_isLoaded(c.world,floor(ex+u.X*d),floor(ez+u.Z*d)) then return end
+		end
+		local entityReach=PlayerTools.reach(c)
+		if not finite(entityReach) or entityReach<=0 then return end
+		local entity=Entities.raycast(ex,ey,ez,u.X,u.Y,u.Z,math.min(hit.dist,entityReach))
+		if entity then return end
+		local yaw,pitch=angles(u)
+		hit.yaw,hit.pitch,hit.ex,hit.ey,hit.ez,hit.sneaking=yaw,pitch,ex,ey,ez,false
+		hit.fx=math.clamp(ex+u.X*hit.dist-hit.x,0,1)
+		hit.fy=math.clamp(ey+u.Y*hit.dist-hit.y,0,1)
+		hit.fz=math.clamp(ez+u.Z*hit.dist-hit.z,0,1)
+		return hit,u
+	end
+	local function support(id)
+		if not id or id==0 or classify(id)~=0 then return false end
+		local n=normId(BlockRegistry.name(id)) or ""
+		-- Only inert building/terrain blocks; do not interact with containers or switches.
+		return n=="stone" or n=="dirt" or n=="grass_block" or n=="netherrack" or n=="end_stone" or n=="deepslate"
+			or n=="obsidian" or n=="bedrock" or n=="cobblestone" or n=="blackstone" or n=="basalt" or n=="sandstone"
+			or n=="smooth_stone" or n=="crying_obsidian" or n=="tuff" or n=="calcite" or n=="granite" or n=="andesite" or n=="diorite" or n=="red_sandstone"
+			or n:match("^polished_")~=nil or n:match("_planks$")~=nil
+			or n:match("_ore$")~=nil or n:match("_concrete$")~=nil or n:match("_wool$")~=nil or n:match("_bricks$")~=nil
+	end
+	-- Face order and normals come from BlockRaycast.FACE_NORMALS. The point is slightly inside the face.
+	local function findFace(c,t,action,item)
+		local faces=BlockRaycast.FACE_NORMALS
+		if type(faces)~="table" then return end
+		for face,n in faces do
+			if action=="crystal" and face~=2 then continue end
+			local x,y,z=t.x,t.y,t.z
+			if action=="place" then x,y,z=x-n[1],y-n[2],z-n[3] end
+			if action=="place" and not support(block(c.world,x,y,z)) then continue end
+			local px,py,pz=x+.5+n[1]*.48,y+.5+n[2]*.48,z+.5+n[3]*.48
+			local hit=cast(c,px,py,pz)
+			if not same(hit,x,y,z) or hit.face~=face then continue end
+			if action=="place" then
+				local bx,by,bz,bid=BlockRules.placement(c.world,item,hit)
+				if bx~=t.x or by~=t.y or bz~=t.z or bid~=ids[item] then continue end
+				if type(inter.survival.blockRestricted)=="function" and inter.survival:blockRestricted("place",hit.id) then continue end
+			end
+			return {px=px,py=py,pz=pz,x=x,y=y,z=z,face=face,id=hit.id,action=action,item=item}
+		end
+	end
+	function A.target(c,now)
+		local best,score
+		for id,r in ControllerClass.others do
+			if type(r)~="table" or not finite(r.x) or not finite(r.y) or not finite(r.z) or math.abs(r.x-c.sim.x)>cfg.targetRange+1 or math.abs(r.z-c.sim.z)>cfg.targetRange+1 or math.abs(r.y-c.sim.y)>cfg.targetRange+1 then continue end
+			local b=PlayerTools.attackBox(c,id,r,now)
+			if not b then continue end
+			local x,y,z=(b[1]+b[4])*.5,b[2],(b[3]+b[6])*.5
+			local d=(x-c.sim.x)^2+(y-c.sim.y)^2+(z-c.sim.z)^2
+			if d<=cfg.targetRange^2 and allowed(x,z) and (not score or d<score) then best,score={id=id,record=r,box=b,x=x,y=y,z=z},d end
+		end
+		return best
+	end
+	local function targetNear(c,t,now)
+		local r=ControllerClass.others[t.id]
+		if r~=t.record then return false end
+		local b=PlayerTools.attackBox(c,t.id,r,now)
+		if not b then return false end
+		local x,y,z=(b[1]+b[4])*.5,b[2],(b[3]+b[6])*.5
+		local dist=(x-t.x-.5)^2+(y-t.y-(t.mode=="CrystalAura" and 1 or .5))^2+(z-t.z-.5)^2
+		return dist<=cfg.targetFollow^2 and allowed(x,z)
+	end
+	local function baseOK(id) return id==ids.obsidian or (ids.bedrock~=nil and id==ids.bedrock) end
+	local function clearCrystal(c,t,now)
+		return block(c.world,t.x,t.y+1,t.z)==0 and block(c.world,t.x,t.y+2,t.z)==0
+			and not occupied(c,t.x,t.y+1,t.z,1,2,now)
+	end
+	local function distanceOK(c,t)
+		local y=t.y+(t.mode=="CrystalAura" and 1 or .5)
+		return (c.sim.x-t.x-.5)^2+(c.sim.y-y)^2+(c.sim.z-t.z-.5)^2>=cfg.selfDistance^2
+	end
+	function A.plan(c,mode,target,now)
+		local crystal=mode=="CrystalAura"
+		local item=crystal and "obsidian" or "respawn_anchor"
+		if crystal and amount("end_crystal")<1 then return nil,"Нет кристаллов" end
+		if not crystal and (amount(item)<1 or amount("glowstone")<A.charges) then return nil,"Нет якоря / светокамня" end
+		local hasBase=amount(item)>0
+		local uncertain=quarantine(c,now)
+		local candidates={}
+		for y=floor(target.y)-1,floor(target.y)+1 do
+			for dx=-2,2 do for dz=-2,2 do
+				local x,z=floor(target.x)+dx,floor(target.z)+dz
+				if uncertain[cellKey(x,y,z)] then continue end
+				local id=block(c.world,x,y,z)
+				local base=crystal and baseOK(id)
+				if not base and (id~=0 or not hasBase) then continue end
+				local t={x=x,y=y,z=z,mode=mode,base=base,id=target.id,record=target.record}
+				local blastY=y+(crystal and 1 or .5)
+				local dist=(target.x-x-.5)^2+(target.y-blastY)^2+(target.z-z-.5)^2
+				if dist>cfg.targetFollow^2 or not distanceOK(c,t) or not allowed(x,z) then continue end
+				if crystal and (block(c.world,x,y+1,z)~=0 or block(c.world,x,y+2,z)~=0) then continue end
+				t.score=dist+(base and -.5 or .0)
+				table.insert(candidates,t)
+			end end
+		end
+		table.sort(candidates,function(a,b) return a.score<b.score end)
+		for i=1,math.min(#candidates,cfg.maxCandidates) do
+			local t=candidates[i]
+			if not t.base and occupied(c,t.x,t.y,t.z,1,1,now) then continue end
+			if crystal and not clearCrystal(c,t,now) then continue end
+			if findFace(c,t,t.base and "crystal" or "place",item) then return t end
+		end
+		return nil,"Нет доступной клетки"
+	end
+	local function step(t,phase,now)
+		t.phase,t.deadline,t.waitBlock,t.blockAck=phase,now+cfg.timeout,false,nil
+	end
+	local function selectFor(t,name,now)
+		if t.swap then
+			if not t.swap.ack then return false,"Жду инвентарь" end
+			if slotName(t.swap.dst)~=t.swap.name then return nil,"Инвентарь изменился" end
+			t.swap=nil
+		end
+		local current=selectedHotbarSlot()
+		if current~=t.selected then return nil,"Слот изменён вручную" end
+		local function match(i)
+			local n=slotName(i)
+			-- Anchor use requires a non-glowstone main hand, and never an offhand glowstone.
+			return name=="@detonate" and n~="glowstone" or name~="@detonate" and n==name
+		end
+		if name=="@detonate" and slotName(45)=="glowstone" then return nil,"Убери светокамень из второй руки" end
+		if match(current) then return now>=(t.selectAt or 0),"Жду смену слота" end
+		local dst
+		for i=36,44 do if match(i) then dst=i break end end
+		if not dst and name~="@detonate" then
+			local src
+			for i=9,35 do if match(i) then src=i break end end
+			if not src then return nil,"Нет предмета: "..name end
+			-- Prefer empty hotbar slots; otherwise a normal game SWAP preserves the old stack.
+			for i=36,44 do if not slotName(i) and i~=t.originalSlot then dst=i break end end
+			if not dst then for i=36,44 do if i~=t.originalSlot then dst=i break end end end
+			if not dst or not InventoryClient.ClickType or InventoryClient.ClickType.SWAP==nil then return nil,"Нет слота для обмена" end
+			t.swap={dst=dst,name=name,count=InventoryClient.slots[src].count,ack=false}
+			InventoryClient:click(src,dst-36,InventoryClient.ClickType.SWAP)
+			return false,"Жду инвентарь"
+		end
+		if not dst then return nil,"Нет слота без светокамня" end
+		selectSlotIndex(dst)
+		if selectedHotbarSlot()~=dst then return nil,"Слот недоступен" end
+		t.selected,t.selectAt=dst,now+cfg.slotDelay
+		return false,"Жду смену слота"
+	end
+	local function use(c,t,action,item)
+		local aim=findFace(c,t,action,item)
+		if not aim then return false,"Грань недоступна" end
+		local u=direction(c,aim.px,aim.py,aim.pz)
+		if not u or not A.canAct(c) then return false,"Ввод занят" end
+		local oldAim,oldYaw,oldPitch,oldTarget=c.aim,c.yaw,c.pitch,inter.target
+		local ok,result,why=pcall(function()
+			c.aim=u
+			c.yaw,c.pitch=angles(u)
+			local hit=inter:pick()
+			if not same(hit,aim.x,aim.y,aim.z) or hit.face~=aim.face or hit.id~=aim.id then return false,"Луч изменился" end
+			inter.target=hit
+			if Entities.targeted() then return false,"Мешает сущность" end
+			inter:placeTarget()
+			return true
+		end)
+		c.aim,c.yaw,c.pitch,inter.target=oldAim,oldYaw,oldPitch,oldTarget
+		if not ok then error(result,0) end
+		return result,why
+	end
+	local function findCrystal(t)
+		for id,e in Entities.all() do
+			if not t.before[id] and type(e)=="table" and e.type=="minecraft:end_crystal" and not e.dead and not e.removed
+				and finite(e.x) and finite(e.y) and finite(e.z) and math.abs(e.x-t.x-.5)<=.6 and math.abs(e.y-t.y-1)<=.6 and math.abs(e.z-t.z-.5)<=.6 then return id,e end
+		end
+	end
+	local function crystalAim(c,e)
+		local reach=PlayerTools.reach(c)
+		if not reach then return end
+		for _,h in {.7,.3,1.3} do
+			local u,ex,ey,ez=direction(c,e.x,e.y+h,e.z)
+			if not u or Gaze.risky(u.X,u.Y,u.Z) then continue end
+			local hit,d=Entities.raycast(ex,ey,ez,u.X,u.Y,u.Z,reach)
+			if hit==e and finite(d) and PlayerTools.visible(c,ex,ey,ez,u.X,u.Y,u.Z,d) then return u end
+		end
+	end
+	function A.tick(c,now)
+		local t=A.job
+		local function fail(note) A.reset(note,now) return false end
+		local mode=State.CrystalAura and "CrystalAura" or State.AnchorAura and "AnchorAura"
+		if not mode then if t then A.reset(nil,now) end return false end
+		if not A.available(mode) then return fail("Модули ауры недоступны") end
+		if not A.dimensionOK(mode) then return fail("Якорь взрывается вне Незера") end
+		if not A.canAct(c) then return fail("Ввод занят / защита") end
+		if not t then
+			if now<A.nextAt then return false end
+			A.nextAt=now+cfg.scanInterval
+			local target=A.target(c,now)
+			if not target then A.note="Нет цели рядом" return false end
+			local reason
+			t,reason=A.plan(c,mode,target,now)
+			if not t then A.note=reason return false end
+			PlayerTools.reset()
+			if State.Mine or State.Netherite or State.Chorus then releaseKeys() Retry.clear() dropTarget(nil) Explore.goal=nil Farm.pause() end
+			t.owner,t.world,t.dim,t.originalSlot,t.selected,t.started=c,c.world,LP:GetAttribute("MC_Dimension"),selectedHotbarSlot(),selectedHotbarSlot(),now
+			if not t.selected then return fail("Инвентарь недоступен") end
+			t.chargeGoal=A.charges
+			A.job=t
+			step(t,t.base and "crystal" or "place",now)
+			if not A.listen(t) then return fail("Нет подтверждений сервера") end
+		end
+		t.lastTick=now
+		if t.owner~=c or t.world~=c.world or t.dim~=LP:GetAttribute("MC_Dimension") or t.mode~=mode or now>t.deadline or now-t.started>cfg.cycleTimeout then return fail("Цикл отменён / нет ответа: "..t.phase) end
+		if t.selected~=selectedHotbarSlot() then return fail("Слот изменён вручную") end
+		local id=block(c.world,t.x,t.y,t.z)
+		-- Completion is still observable when the target dies or leaves after activation.
+		if t.phase=="broken" then
+			local e=Entities.all()[t.entityId]
+			if not e or e.dead or e.removed then A.confirmed+=1 return fail("Кристалл исчез после удара") end
+			return true
+		elseif t.phase=="detonated" then
+			if t.blockAck and t.blockAck.id~=ids.respawn_anchor and id==t.blockAck.id then A.confirmed+=1 return fail("Якорь исчез после активации") end
+			return true
+		end
+		if not distanceOK(c,t) or not targetNear(c,t,now) or not allowed(t.x,t.z) or id==nil then return fail("Цель ушла / слишком близко") end
+		local crystal=mode=="CrystalAura"
+		local function equip(name)
+			local ready,msg=selectFor(t,name,now)
+			if ready==nil then fail(msg) return nil end
+			if not ready then A.note=msg end
+			return ready
+		end
+		if t.phase=="place" then
+			local item=crystal and "obsidian" or "respawn_anchor"
+			if id~=0 or occupied(c,t.x,t.y,t.z,1,1,now) or crystal and not clearCrystal(c,t,now) then return fail("Клетка занята") end
+			local ready=equip(item) if ready~=true then return ready==false end
+			step(t,"placed",now) t.waitBlock=true
+			-- A locally predicted block without a server acknowledgement must not
+			-- immediately become an apparently pre-existing, reliable base.
+			quarantine(c,now)[cellKey(t.x,t.y,t.z)]=now+cfg.unconfirmedTtl
+			local ok,msg=use(c,t,"place",item) if not ok then return fail(msg) end
+			A.note="Жду установку · "..item
+		elseif t.phase=="placed" then
+			local expected=crystal and ids.obsidian or ids.respawn_anchor
+			if t.blockAck and t.blockAck.id==expected and id==expected then
+				quarantine(c,now)[cellKey(t.x,t.y,t.z)]=nil
+				step(t,crystal and "crystal" or "charge",now)
+			end
+		elseif t.phase=="crystal" then
+			if not baseOK(id) or not clearCrystal(c,t,now) then return fail("Нет места для кристалла") end
+			local ready=equip("end_crystal") if ready~=true then return ready==false end
+			t.before={} for eid in Entities.all() do t.before[eid]=true end
+			step(t,"spawn",now)
+			local ok,msg=use(c,t,"crystal","end_crystal") if not ok then return fail(msg) end
+			A.note="Жду появления кристалла"
+		elseif t.phase=="spawn" then
+			local eid,e=findCrystal(t)
+			if eid then t.entityId,t.entity=eid,e step(t,"break",now) end
+		elseif t.phase=="break" then
+			local e=Entities.all()[t.entityId]
+			if e~=t.entity or e.id~=t.entityId or e.dead or e.removed then return fail("Кристалл исчез") end
+			local u=crystalAim(c,e)
+			if not u then return fail("Кристалл вне досягаемости") end
+			local yaw,pitch=angles(u)
+			-- The real EntityInteract attack has only id/action. Let the normal
+			-- PlayerState tick carry the aim before striking; don't change Kill Aura.
+			if not finite(c.ticks) then return fail("Нет счётчика PlayerState") end
+			c.yaw,c.pitch=yaw,pitch
+			if not t.aimTick or math.abs((yaw-t.aimYaw+180)%360-180)>5 or math.abs(pitch-t.aimPitch)>5 then
+				t.aimTick,t.aimYaw,t.aimPitch=c.ticks,yaw,pitch
+				return true
+			end
+			if c.ticks-t.aimTick<2 then return true end
+			local r=remote("EntityInteract") if not r then return fail("Нет EntityInteract") end
+			step(t,"broken",now)
+			r:FireServer(e.id,1)
+			inter.survival:swing()
+			A.note="Жду исчезновение кристалла"
+		elseif t.phase=="charge" then
+			if id~=ids.respawn_anchor then return fail("Якорь исчез") end
+			local n=chargeOf(c.world:getState(t.x,t.y,t.z))
+			if n==nil then return fail("Неизвестный заряд") end
+			if n>=t.chargeGoal then step(t,"detonate",now) return true end
+			local ready=equip("glowstone") if ready~=true then return ready==false end
+			step(t,"charged",now) t.waitBlock=true t.previousCharge=n
+			local ok,msg=use(c,t,"anchor","glowstone") if not ok then return fail(msg) end
+			A.note=("Заряд %d/%d · жду сервер"):format(n,t.chargeGoal)
+		elseif t.phase=="charged" then
+			if id~=ids.respawn_anchor then return fail("Якорь исчез") end
+			local n=chargeOf(c.world:getState(t.x,t.y,t.z))
+			if t.blockAck and t.blockAck.id==id and t.blockAck.charges and t.blockAck.charges>t.previousCharge and n==t.blockAck.charges then step(t,"charge",now) end
+		elseif t.phase=="detonate" then
+			if id~=ids.respawn_anchor or (chargeOf(c.world:getState(t.x,t.y,t.z)) or 0)<t.chargeGoal then return fail("Заряд не подтверждён") end
+			local ready=equip("@detonate") if ready~=true then return ready==false end
+			step(t,"detonated",now) t.waitBlock=true
+			local ok,msg=use(c,t,"anchor","@detonate") if not ok then return fail(msg) end
+			A.note="Жду исчезновение якоря"
+		end
+		return true
+	end
+	function A.guard(c,now)
+		local t=A.job
+		if t and (not State[t.mode] or not c or t.owner~=c or t.world~=c.world or t.dim~=LP:GetAttribute("MC_Dimension") or not A.canAct(c) or t.lastTick and now-t.lastTick>.5) then
+			A.reset("Цикл прерван",now)
+		end
+	end
+end)()
+
 local Visuals={theme=1,nativeSky=false,light=UserInputService.TouchEnabled==true,live={},keys={"ShaderSky","RiverMist","WorldFX"}}
 function Visuals.init()
 	local V=Visuals
@@ -5872,6 +6382,11 @@ local function setFlag(k, on)
 			return
 		end
 	end
+	if on and (k=="CrystalAura" or k=="AnchorAura") and not ExplosiveAura.available(k) then return setStatus("Аура: игровые модули недоступны") end
+	if k=="CrystalAura" or k=="AnchorAura" then
+		ExplosiveAura.reset()
+		if on then State[k=="CrystalAura" and "AnchorAura" or "CrystalAura"]=false end
+	end
 	if on and (k=="KillAura" or k=="PlayerESP") and not PlayerTools.available() then return setStatus("PlayerPose недоступен") end
 	if on and k=="PlayerESP" and not PlayerTools.overlay then return setStatus("Player ESP: экран недоступен") end
 	if on and StorageCount[k]==0 then return setStatus("ESP: тип блока не найден в этой сборке") end
@@ -5975,6 +6490,7 @@ local function stopAll()
 		if StorageCount[k]==nil and k~="ESPTracers" and k~="PlayerNames" and k~="PlayerBoxes" and k~="SilentAim" and k~="AuraFast" then State[k] = false end
 	end
 	Craft.abort = true
+	ExplosiveAura.reset("Выключены")
 	PlayerTools.reset()
 	PlayerTools.clear()
 	StorageESP.clear()
@@ -5999,16 +6515,31 @@ function Progress.reset(c,now)
 	Progress.world=c and c.world
 	Progress.x,Progress.y,Progress.z=c and c.sim.x,c and c.sim.y,c and c.sim.z
 	Progress.dug,Progress.last=Farm.confirmed,now
+	Progress.best={}
 end
 function Progress.recover(c,now,reason)
 	local step=Nav.path and Nav.path[Nav.i]
+	local nether=Depth.active()
 	if step then
 		Nav.blockCell(step.x,step.y,step.z)
 		Nav.blockCell(step.x,step.y+1,step.z)
+		if nether then
+			Nav.blocked[key3(step.x,step.y,step.z)]=now+CONFIG.NetherRecoverTtl
+			Nav.blocked[key3(step.x,step.y+1,step.z)]=now+CONFIG.NetherRecoverTtl
+		end
+	end
+	if nether then
+		local pending=Retry.waiting or Retry.last or Panel.digAim
+		if pending and pending.world==c.world then Nav.blocked[key3(pending.x,pending.y,pending.z)]=now+CONFIG.NetherRecoverTtl end
+		Falling.step,Falling.since,Falling.quietUntil=nil,nil,nil
+		Explore.loadKey,Explore.loadSince=nil,nil
+		Depth.goal=nil
+		Miner.nearAt=0
+		Scanner.lastStart=-math.huge
 	end
 	Retry.clear()
 	releaseKeys()
-	dropTarget(Depth.active() and CONFIG.NetherRetry or 30)
+	dropTarget(nether and CONFIG.NetherRecoverTtl or 30)
 	Explore.goal,Explore.waitUntil=nil,0
 	Progress.reset(c,now)
 	setStatus(reason or "Нет прогресса · перестраиваю маршрут")
@@ -6020,11 +6551,25 @@ function Progress.tick(c,now)
 	end
 	local dx,dy,dz=c.sim.x-Progress.x,c.sim.y-Progress.y,c.sim.z-Progress.z
 	if dx*dx+dy*dy+dz*dz>=0.25 then Progress.reset(c,now) return end
-	-- Increasing destroyProgress is real progress as well as a confirmed broken block.
-	if Depth.active() and Dig.progressAt and Dig.progressAt>Progress.last then
-		Progress.last=Dig.progressAt
+	local nether=Depth.active()
+	if nether then
+		-- Only NEW progress on a particular block extends the timer. Re-starting
+		-- the same failed block from zero must not keep the watchdog alive forever.
+		if Dig.key and Dig.id and Dig.progressAt and Dig.progressAt>Progress.last and type(Dig.progress)=="number" then
+			local key=Dig.key..":"..tostring(Dig.id)
+			if Dig.progress>(Progress.best[key] or 0)+1e-6 then
+				Progress.best[key]=Dig.progress
+				Progress.last=Dig.progressAt
+			end
+		end
+		if now>=(Progress.nextSweep or 0) then
+			Progress.nextSweep=now+CONFIG.NetherCacheSweep
+			for _,map in {Nav.blocked,Miner.blacklist,Miner.planFailed} do
+				for k,untilAt in map do if untilAt<=now then map[k]=nil end end
+			end
+		end
 	end
-	if now-Progress.last>=CONFIG.ProgressTimeout then Progress.recover(c,now) return true end
+	if now-Progress.last>=(nether and CONFIG.NetherProgressTimeout or CONFIG.ProgressTimeout) then Progress.recover(c,now) return true end
 end
 function Progress.pause(c,now)
 	clearPath()
@@ -6038,6 +6583,9 @@ local function farmFrame(dt)
 	PlayerTools.plan=nil
 	local c = ensureController()
 	local now=os.clock()
+	if ExplosiveAura.job then
+		if not Panel.guard("Explosive guard",ExplosiveAura.guard,c,now) then ExplosiveAura.reset("Ошибка контроля",now,false) end
+	end
 	Flight.check(c)
 	local dimension=LP:GetAttribute("MC_Dimension")
 	updateHeightBounds()
@@ -6161,6 +6709,13 @@ local function farmFrame(dt)
 	if Seller.phase~="idle" then Eat.stop() Progress.pause(c,now) return end
 	if not emergency and Eat.tick(c,now) then Progress.pause(c,now) return end
 	if emergency and Eat.active then Eat.stop() end
+	if State.CrystalAura or State.AnchorAura then
+		local ok,engaged=pcall(ExplosiveAura.tick,c,now)
+		if not ok then
+			ExplosiveAura.reset("Ошибка ауры",now)
+			Panel.guard("Explosive Aura",function() error(engaged) end)
+		elseif engaged then Progress.pause(c,now) return end
+	end
 	if State.KillAura then
 		local ok,engaged=pcall(PlayerTools.tick,c,dt,now)
 		if not ok then PlayerTools.reset() PlayerTools.note="Ошибка боя" Panel.guard("Kill Aura",function() error(engaged) end)
@@ -6170,7 +6725,10 @@ local function farmFrame(dt)
 		Chorus.rtp(c,now)
 		return
 	end
-	if #Threats.list==0 and not Brain.fleeing and Retry.confirm(c,dt,now) then return end
+	if #Threats.list==0 and not Brain.fleeing and Retry.confirm(c,dt,now) then
+		if Depth.active() and Rescue.canAct(c) and world_isLoaded(c.world,floor(c.sim.x),floor(c.sim.z)) then Progress.tick(c,now) end
+		return
+	end
 	if #Threats.list==0 and not Brain.fleeing and not Retry.waiting and not Retry.last and Miner.phase~="break" and Miner.phase~="pickup" and not State.Fly and not Flight.wings and State.Sell and Seller.phase == "idle" and not Craft.running and not menuIsOpen()
 		and not c.frozen and not c.uiBlocked and not (ui and (ui.screen or ui.container)) and now - lastSellCheck >= 0.4 then
 		lastSellCheck = now
@@ -6201,7 +6759,15 @@ local function farmFrame(dt)
 
 	if Retry.waiting then
 		if #Threats.list>0 or Brain.fleeing then Retry.clear() releaseKeys()
-		elseif Retry.tick(c,dt,now) then Progress.pause(c,now) return end
+		else
+			local wasBlock=Retry.reason=="block"
+			if Retry.tick(c,dt,now) then
+				if Depth.active() and Retry.reason~="loading" and (wasBlock or Retry.reason=="block") and Rescue.canAct(c) and world_isLoaded(c.world,floor(c.sim.x),floor(c.sim.z)) then
+					Progress.tick(c,now)
+				else Progress.pause(c,now) end
+				return
+			end
+		end
 	end
 	if not (State.Netherite and inNether()) then craftCheck(now) end
 	if active and (c.frozen or c.uiBlocked or menuIsOpen() or UserInputService:GetFocusedTextBox() or (ui and (ui.screen or ui.container or ui.chat and ui.chat.isOpen)) or not interValid(inter) or inter.enabled==false) and not Craft.running then
@@ -6587,8 +7153,8 @@ local function buildGui()
 	label(main,77,5,108,52,"LUCID",26,bright,false,bold)
 	box(main,189,12,1,356,rule)
 	local pages,tabs,page={},{},nil
-	local titles={AutoTotem="Auto Totem",Visuals="Визуалы",WorldFX="Частицы мира",RiverMist="Утренний туман",ShaderSky="Shader Sky",Farm="Добыча",Protection="Защита",World="Мир",ESP="Блок ESP",Combat="PvP",ESPColor="Цвет подсветки",Settings="Настройки",Maps="Карты",Unload="Выход",
-		Mine="Авто-майн",Netherite="Авто-незерит",Chorus="Хорус",Craft="Автокрафт",Sell="Автопродажа",Fly="Horizon",Path="Маршрут",Xray="X-Ray",Eat="Автоеда",AntiDie="Anti Die",StorageESP="Подсветка блоков",ESPTracers="Трассеры",ESPChest="Сундуки",ESPBarrel="Бочки",ESPEnderChest="Эндер-сундуки",KillAura="Kill Aura",SilentAim="Silent Aim",AuraFast="Быстрый КД",PlayerESP="Player ESP",PlayerNames="Неймтеги",PlayerBoxes="Боксы"}
+	local titles={AutoTotem="Auto Totem",Visuals="Визуалы",WorldFX="Частицы мира",RiverMist="Утренний туман",ShaderSky="Shader Sky",Farm="Добыча",Protection="Защита",World="Мир",ESP="Блок ESP",Combat="PvP",Explosives="Взрывные ауры",ESPColor="Цвет подсветки",Settings="Настройки",Maps="Карты",Unload="Выход",
+		Mine="Авто-майн",Netherite="Авто-незерит",Chorus="Хорус",Craft="Автокрафт",Sell="Автопродажа",Fly="Horizon",Path="Маршрут",Xray="X-Ray",Eat="Автоеда",AntiDie="Anti Die",StorageESP="Подсветка блоков",ESPTracers="Трассеры",ESPChest="Сундуки",ESPBarrel="Бочки",ESPEnderChest="Эндер-сундуки",KillAura="Kill Aura",CrystalAura="Crystal Aura",AnchorAura="Anchor Aura",SilentAim="Silent Aim",AuraFast="Быстрый КД",PlayerESP="Player ESP",PlayerNames="Неймтеги",PlayerBoxes="Боксы"}
 	local heading=label(main,211,4,246,52,"Добыча",25,bright,false,bold)
 	local function selectPage(name)
 		if page==name then return end
@@ -6596,7 +7162,7 @@ local function buildGui()
 		heading.Text=titles[name]
 		for k,p in pages do p.Visible=k==page end
 		for k,t in tabs do
-			local on=k==page or (k=="Farm" and page=="Maps") or (k=="ESP" and page=="ESPColor")
+			local on=k==page or (k=="Farm" and page=="Maps") or (k=="ESP" and page=="ESPColor") or (k=="Combat" and page=="Explosives")
 			t.bg.BackgroundTransparency=on and 0 or 1
 			t.strip.Visible=on
 			t.tint(on and accent or bright)
@@ -6606,7 +7172,7 @@ local function buildGui()
 		p.Position=UDim2.fromOffset(217,60)
 		animate(p,.14,{Position=UDim2.fromOffset(211,60)})
 	end
-	for _,name in {"Farm","Protection","World","ESP","Combat","Visuals","Settings","Maps","ESPColor","Unload"} do
+	for _,name in {"Farm","Protection","World","ESP","Combat","Explosives","Visuals","Settings","Maps","ESPColor","Unload"} do
 		local p=box(main,211,60,288,254)
 		p.Name="Page_"..name
 		p.Visible=false
@@ -6723,15 +7289,29 @@ local function buildGui()
 	Flight.button=button(pages.World,0,162,288,45,Flight.actionText or "Скорость ×1",sub,accent,Flight.cycle)
 	Flight.button.Name="FlightSpeed"
 	local combat=pages.Combat
-	toggle(combat,"KillAura",0,31)
-	toggle(combat,"SilentAim",31,31)
-	toggle(combat,"AuraFast",62,31)
-	toggle(combat,"PlayerESP",93,31)
-	toggle(combat,"PlayerNames",124,31)
-	toggle(combat,"PlayerBoxes",155,31)
-	local combatCharge=label(combat,2,191,284,21,"КД  —",13,accent)
-	local combatStatus=label(combat,2,212,284,21,"Выключена",13,muted)
-	local playerCount=label(combat,2,233,284,20,"ESP  0  ·  Отпр. 0 / отв. 0",12,muted)
+	toggle(combat,"KillAura",0,28)
+	toggle(combat,"SilentAim",28,28)
+	toggle(combat,"AuraFast",56,28)
+	toggle(combat,"PlayerESP",84,28)
+	toggle(combat,"PlayerNames",112,28)
+	toggle(combat,"PlayerBoxes",140,28)
+	local combatCharge=label(combat,2,170,284,18,"КД  —",12,accent)
+	local combatStatus=label(combat,2,188,284,18,"Выключена",12,muted)
+	local playerCount=label(combat,2,206,284,18,"ESP  0  ·  Отпр. 0 / отв. 0",12,muted)
+	button(combat,0,226,288,28,"Crystal / Anchor  ›",sub,bright,function() selectPage("Explosives") end).Name="OpenExplosives"
+	local explosivePage=pages.Explosives
+	toggle(explosivePage,"CrystalAura",0,46)
+	toggle(explosivePage,"AnchorAura",46,46)
+	local chargeButton
+	chargeButton=button(explosivePage,0,100,288,41,"Заряды якоря  ·  "..ExplosiveAura.charges,sub,bright,function()
+		ExplosiveAura.charges=ExplosiveAura.charges==2 and 3 or 2
+		chargeButton.Text="Заряды якоря  ·  "..ExplosiveAura.charges
+	end)
+	chargeButton.Name="AnchorCharges"
+	local explosiveStatus=label(explosivePage,2,146,284,48,"Выключены",13,accent)
+	explosiveStatus.TextWrapped=true
+	local explosiveCount=label(explosivePage,2,194,284,22,"Завершено: 0",12,muted)
+	button(explosivePage,0,220,288,34,"‹  PvP",sub,bright,function() selectPage("Combat") end).Name="ExplosivesBack"
 	local esp=pages.ESP
 	toggle(esp,"StorageESP",0,46)
 	toggle(esp,"ESPTracers",46,42)
@@ -6966,6 +7546,9 @@ local function buildGui()
 			combatCharge.Text=charge and ("КД %d%% / %d%%   ·   %.2f с"):format(math.round(charge*100),math.round(PlayerTools.minCharge()*100),delay*PlayerTools.minCharge()) or "КД  —"
 			combatStatus.Text=PlayerTools.note
 			playerCount.Text=("ESP %d  ·  Отпр. %d / отв. %d"):format(PlayerTools.count,PlayerTools.sent,PlayerTools.acks)
+		elseif page=="Explosives" then
+			explosiveStatus.Text=not (State.CrystalAura or State.AnchorAura) and "Выключены" or ExplosiveAura.note
+			explosiveCount.Text="Завершено: "..ExplosiveAura.confirmed
 		elseif page=="Protection" then
 			local hp=LP:GetAttribute("MC_Health")
 			local food=OwnData and type(OwnData.get)=="function" and OwnData.get("MC_Food")
@@ -7011,6 +7594,7 @@ end
 
 destroy = function()
 	if destroyed then return end
+	ExplosiveAura.reset("Выключены")
 	destroyed = true
 	Visuals.reset()
 	Buried.reset()
