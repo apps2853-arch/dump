@@ -1,6 +1,6 @@
 --!nocheck
 --[[
-	LUCID • Miner v9 | Luau | исходник diamond_xray_miner_v6.lua
+	LUCID • Miner v10 | Luau | исходник diamond_xray_miner_v6.lua
 	Авто-майн и авто-незерит продолжают тоннель на текущей высоте без разворотов по таймеру.
 	Если нет безопасной клетки, работа приостанавливается. Учитываются только загруженные блоки.
 	Карта X/Z показывает последние точки сессии, счётчик добычи использует прирост инвентаря.
@@ -38,7 +38,7 @@ local CONFIG = {
 	
 	SellCommand = "/sell", -- SmpClient.lua: слэш-команды уходят в SmpRemotes.Chat
 	SellMenuTimeout = 8,
-	SellStepTimeout = 3,
+	SellStepTimeout = 8,
 	SellFailCooldown = 60,
 	LootRadius = 24, LootStep = 18, -- блоки от растения и секунды на один предмет
 	RtpCommand = "/rtp", RtpCooldown = 35, -- локальная пауза, не измерение сервера
@@ -357,6 +357,7 @@ local function track(c)
 end
 
 local function setStatus(text)
+	Panel.lastStatus=text
 	say(text)
 	if statusLabel then
 		statusLabel.Text = text
@@ -1445,22 +1446,41 @@ local function digReset()
 end
 
 -- SmpClient.attach: Event("chat", text, sender). Таймеры заданы локально.
-local Retry={delay=7.5}
+local Retry={delay=7.5,maxRounds=4,chatSeen=setmetatable({},{__mode="k"})}
 function Retry.clear()
-	Retry.last,Retry.waiting,Retry.untilAt,Retry.countdown=nil,nil,nil,nil
+	Retry.last,Retry.waiting,Retry.untilAt,Retry.countdown,Retry.rounds=nil,nil,nil,nil,nil
 end
-function Retry.message(kind,msg,sender,now)
-	if destroyed or kind~="chat" or type(msg)~="string" or (type(sender)=="number" and sender>0) then return end
-	local text=msg:gsub("§.",""):lower():match("^%s*(.-)%s*$")
-	if not (text:match("^loading this area%f[%A]") or text:match("^loading this arena%f[%A]")) then return end
-	local p=Retry.last
-	if not p or now-p.at>2.5 or not ctl or ctl.world~=p.world or not State[p.mode] or State.Fly then return end
-	if Retry.waiting and Retry.countdown~=0 then return end
+function Retry.wait(p,now,delay)
+	if Retry.waiting~=p then Retry.rounds=0 end
 	Retry.waiting=p
-	Retry.untilAt=now+Retry.delay
+	Retry.rounds=(Retry.rounds or 0)+1
+	Retry.untilAt=now+(delay or Retry.delay)
 	Retry.countdown=nil
 	releaseKeys()
 	digReset()
+end
+function Retry.message(kind,msg,sender,now)
+	if destroyed or kind~="chat" or type(msg)~="string" or (sender~=nil and sender~=0 and sender~=false) then return end
+	local text=msg:gsub("§%w",""):lower():match("^%s*(.-)%s*$")
+	if not (text:match("^loading this area%f[%A]") or text:match("^loading this arena%f[%A]")) then return end
+	local p=Retry.last or Retry.waiting
+	if not p or (not Retry.waiting and now-p.at>5) or not ctl or ctl.world~=p.world or not State[p.mode] or State.Fly then return end
+	if Retry.waiting and Retry.countdown~=0 then return end
+	Retry.wait(p,now)
+end
+-- Chat._add inserts newest entries first; ignore existing history on attachment.
+function Retry.poll(now)
+	local lines=ui and ui.chat and ui.chat.lines
+	if type(lines)~="table" then return end
+	local fresh=Retry.chatLines~=lines
+	Retry.chatLines=lines
+	for i=math.min(#lines,100),1,-1 do
+		local line=lines[i]
+		if type(line)=="table" and not Retry.chatSeen[line] then
+			Retry.chatSeen[line]=true
+			if not fresh then Retry.message("chat",line.text,line.from,now) end
+		end
+	end
 end
 
 -- Ломает клетку (bx,by,bz). Возвращает "digging" | "done" | "unsafe" | "stalled".
@@ -1592,6 +1612,7 @@ local function digCell(c, dt, bx, by, bz)
 		Dig.since,Dig.lastActive,Nav.stepAt,Nav.moveAt=now,now,now,now
 		Dig.alt=Dig.alt%#ALT+1
 		setStatus("Блок остался  ·  повтор "..Dig.attempt.."/3")
+		if Farm.active and Retry.last and not Retry.waiting and match then Retry.wait(Retry.last,now) end
 	end
 	return "digging"
 end
@@ -1877,181 +1898,191 @@ function Loot.split(slot,id,amount)
 	return ok and result==true
 end
 
-local function rowIsItem(row)
-	local s = type(row) == "table" and row[2]
-	if type(s) == "table" then
-		return normId(s.id or s[1]) == Seller.item
-	end
-	return false
+-- DonutMenu.update/closed: current screen packet and token identify our menu.
+function Seller.ownScreen()
+	local screen=ui and ui.screen
+	local p=screen and screen.donut and screen.packet
+	return type(p)=="table" and p.selling==true and p.token~=nil and p.token==Seller.token and screen or nil
 end
-
+function Seller.close()
+	if not Seller.token then return end
+	if Seller.ownScreen() then
+		local ok=pcall(function() ui:closeScreen() end)
+		if ok then return end
+	end
+	if EventRemote then pcall(function() EventRemote:FireServer("donutExit",Seller.token) end) end
+end
 local function sellFinish(msg, failed)
-	if failed and Seller.token and EventRemote then pcall(function() EventRemote:FireServer("donutExit",Seller.token) end) end
-	Seller.phase = "idle"
+	if failed then
+		Seller.close()
+		if Seller.pending and Seller.phase=="moving" then
+			Seller.cooldownUntil[Seller.pending.id]=os.clock()+CONFIG.SellFailCooldown
+		else
+			for id in Seller.budget or {} do Seller.cooldownUntil[id]=os.clock()+CONFIG.SellFailCooldown end
+		end
+	end
+	Seller.phase="idle"
+	Seller.pending=nil
 	Loot.nextSell=os.clock()+5
 	if not failed then Loot.observe(false) end
-	if failed then
-		Seller.cooldownUntil[Seller.item] = os.clock() + CONFIG.SellFailCooldown
-	end
 	setStatus(msg)
 end
 
-local function dumpPacket(packet)
-	if not CONFIG.Debug or Seller.dumped then
-		return
-	end
-	Seller.dumped = true
-	say("пакет меню: selling =", tostring(packet.selling), "token =", typeof(packet.token))
-	for i, row in packet.rows or {} do
-		local s = type(row) == "table" and row[2]
-		say("row", i, "slot", tostring(row[1]), "stack:", type(s), type(s) == "table" and tostring(s.id) or "", "label:", type(row[3]))
-		if i >= 12 then
-			break
-		end
-	end
+function Seller.fail(msg)
+	sellFinish(msg,true)
 end
 
 local function handleMenu(packet)
-	if packet.token==nil or not State.Sell then return end
-	dumpPacket(packet)
-	local token = packet.token
-	local items = {}
-	local invSlot, boxCount,staged,remaining = nil, 0,0,0
-	local candidates={}
-	for _, row in packet.rows or {} do
-		local slot = type(row)=="table" and row[1]
-		if type(slot)~="number" or slot%1~=0 or slot<0 or slot>=90 or items[slot] then
-			sellFinish("Неизвестная раскладка /sell",true)
-			return
-		else
-			if slot>=0 and slot<53 and not rowIsItem(row) then
-				sellFinish("В продаже есть другой предмет, проверь меню", true)
-				return
-			end
-			items[slot] = row
-			if rowIsItem(row) then
-				if slot >= 54 and slot < 90 then
-					local st=row[2]
-					local n=st.count
-					if type(n)~="number" or n%1~=0 or n<=0 or not Loot.allow(st,Seller.item) then sellFinish("Неизвестный стак /sell",true) return end
-					remaining+=n
-					table.insert(candidates,{slot=slot,n=n})
-				elseif slot >= 0 and slot < 53 then
-					local st=row[2]
-					if type(st.count)~="number" or st.count%1~=0 or st.count<=0 or not Loot.allow(st,Seller.item) then sellFinish("Неизвестный стак в продаже",true) return end
-					boxCount += 1
-					staged+=st.count
-				end
-			end
-		end
-	end
-
-	if Seller.token and Seller.token~=token then sellFinish("Изменилось меню продажи",true) return end
-	local previousToken=Seller.token
+	if not State.Sell or Seller.phase=="idle" or Seller.phase=="confirming" or Seller.phase=="sync" then return end
+	if packet.token==nil or type(packet.rows)~="table" then return end
+	local token=packet.token
+	if Seller.token~=nil and Seller.token~=token then return Seller.fail("Продажа: сменился токен меню") end
 	Seller.token=token
-	if staged>Seller.budget or remaining+staged~=Seller.bagBefore then sellFinish("Количество в /sell не совпало с инвентарём",true) return end
-	for _,p in candidates do
-		if p.n<=Seller.budget-staged then invSlot=p.slot break end
-	end
-	if previousToken==token and Seller.invSlot==invSlot and Seller.boxCount==boxCount then return end
-	Seller.token,Seller.invSlot,Seller.boxCount=token,invSlot,boxCount
-	if invSlot then
-		local free = nil
-		for s = 0, 52 do
-			if not items[s] then
-				free = s
-				break
+	local items, staged, total, candidates={}, {}, {}, {}
+	local boxCount=0
+	for _,row in packet.rows do
+		local slot=type(row)=="table" and row[1]
+		if type(slot)~="number" or slot%1~=0 or slot<0 or slot>=90 or items[slot] then return Seller.fail("Продажа: неизвестная раскладка меню") end
+		items[slot]=row
+		local st=row[2]
+		local id=type(st)=="table" and normId(st.id)
+		local n=type(st)=="table" and st.count
+		if slot<53 or (slot>=54 and id and Seller.budget[id]) then
+			if not id or not Seller.budget[id] or type(n)~="number" or n%1~=0 or n<1 or n>99 or not Loot.allow(st,id) then
+				if slot<53 then return Seller.fail("Продажа: неожиданный предмет в ящике") end
+				continue
+			end
+			total[id]=(total[id] or 0)+n
+			if slot<53 then
+				staged[id]=(staged[id] or 0)+n
+				boxCount+=1
+			else
+				table.insert(candidates,{slot=slot,id=id,n=n})
 			end
 		end
-		if not free then
-			EventRemote:FireServer("donutExit", token)
-			sellFinish("ящик продажи заполнен, продажа прервана", true)
+	end
+	for id,n in total do
+		if n>(Seller.bagBefore[id] or 0) or (staged[id] or 0)>Seller.budget[id] then return Seller.fail("Продажа: превышен лимит добычи "..id) end
+	end
+	local pending=Seller.pending
+	if pending then
+		local row=items[pending.dest]
+		local st=row and row[2]
+		if type(st)~="table" or normId(st.id)~=pending.id or st.count~=pending.n then return end
+		if (staged[pending.id] or 0)~=pending.expected then return Seller.fail("Продажа: перенос не совпал") end
+		Seller.pending=nil
+	end
+	-- Acknowledged staging must never change except for our own move.
+	for id,n in Seller.staged do
+		if (staged[id] or 0)<n then return Seller.fail("Продажа: предмет исчез из ящика") end
+	end
+	if not pending then
+		for id,n in staged do
+			if n~=(Seller.staged[id] or 0) then return Seller.fail("Продажа: посторонний перенос") end
+		end
+	else
+		for id,n in staged do
+			if id~=pending.id and n~=(Seller.staged[id] or 0) then return Seller.fail("Продажа: посторонний перенос") end
+		end
+	end
+	Seller.staged=staged
+	table.sort(candidates,function(a,b) return a.slot<b.slot end)
+	local free
+	for slot=0,52 do if not items[slot] then free=slot break end end
+	for _,p in candidates do
+		if free and p.n<=Seller.budget[p.id]-(staged[p.id] or 0) then
+			Seller.pending={id=p.id,n=p.n,dest=free,expected=(staged[p.id] or 0)+p.n}
+			Seller.phase,Seller.sentAt="moving",os.clock()
+			setStatus("Продажа: переношу "..p.id.." ×"..p.n)
+			local ok=pcall(function() EventRemote:FireServer("donutClick",token,p.slot,{drop=free}) end)
+			if not ok then Seller.fail("Продажа: ошибка отправки переноса") end
 			return
 		end
-		Seller.phase = "moving"
-		Seller.sentAt = os.clock()
-		EventRemote:FireServer("donutClick", token, invSlot, { drop = free }) -- DonutMenu.lua:977 dropSell
+	end
+	if boxCount>0 then
+		if not items[53] then return Seller.fail("Продажа: нет кнопки подтверждения") end
+		Seller.phase,Seller.sentAt="confirming",os.clock()
+		setStatus("Продажа: подтверждаю "..boxCount.." стак(ов)")
+		local ok=pcall(function() EventRemote:FireServer("donutClick",token,53,{}) end)
+		if not ok then Seller.fail("Продажа: ошибка подтверждения") end
 		return
 	end
-
-	if boxCount > 0 then
-		if not items[53] then
-			sellFinish("Нет кнопки подтверждения /sell",true)
-			return
-		end
-		Seller.phase = "confirming"
-		Seller.sentAt = os.clock()
-		EventRemote:FireServer("donutClick", token, 53, {}) -- слот 53 = кнопка продажи (DonutMenu.lua:900, 1109)
-		return
-	end
-
-	EventRemote:FireServer("donutExit", token)
-	sellFinish("в меню продажи нет предмета " .. Seller.item, true)
+	Seller.fail("Продажа: нет доступных стак(ов) добычи в меню")
 end
 
-local function startSell(item)
+local function startSell()
 	if not (ChatRemote and EventRemote) then
-		setStatus("нет SmpRemotes.Chat или SmpRemotes.Event: продажа недоступна")
-		Seller.cooldownUntil[item] = os.clock() + CONFIG.SellFailCooldown
-		return
+		Loot.nextSell=os.clock()+CONFIG.SellFailCooldown
+		return setStatus("Продажа: SmpRemotes недоступны")
 	end
-	Seller.item = item
-	Seller.token = nil
-	Seller.phase = "opening"
-	Seller.startedAt = os.clock()
-	Seller.before = Loot.snapshot()[item] or 0
-	Seller.budget = Loot.available(item,Loot.snapshot())
-	Seller.bagBefore=0
-	forEachStack(function(_,id,st) if id==item then Seller.bagBefore+=st.count end end,9,44)
-	if Seller.budget<=0 then Seller.phase="idle" return end
+	local now=os.clock()
+	local counts=Loot.snapshot()
+	Seller.budget,Seller.bagBefore,Seller.staged={},{},{}
+	forEachStack(function(_,id,st)
+		if id then
+			Seller.bagBefore[id]=(Seller.bagBefore[id] or 0)+st.count
+			local surplus=Loot.available(id,counts)
+			if surplus>=st.count and (Seller.cooldownUntil[id] or 0)<=now and Loot.allow(st,id) then Seller.budget[id]=surplus end
+		end
+	end,9,44)
+	if not next(Seller.budget) then return false end
+	Seller.before=counts
+	Seller.token,Seller.pending,Seller.sawScreen=nil,nil,false
+	Seller.phase,Seller.startedAt="opening",now
 	releaseKeys()
 	Nav.clear()
-	setStatus(("продажа: отправляю %s (%s: %d)"):format(CONFIG.SellCommand, item, Seller.before))
-	ChatRemote:FireServer(CONFIG.SellCommand)
+	digReset()
+	setStatus("Продажа: открываю "..CONFIG.SellCommand)
+	local ok=pcall(function() ChatRemote:FireServer(CONFIG.SellCommand) end)
+	if not ok then Seller.fail("Продажа: не удалось открыть меню") end
+	return true
 end
 
 if EventRemote and EventRemote:IsA("RemoteEvent") then
-	track(EventRemote.OnClientEvent:Connect(function(kind, packet)
-		if Seller.phase == "idle" then
-			return
-		end
-		if kind == "donutMenu" and type(packet) == "table" and packet.selling == true and type(packet.rows) == "table" then
-			if Seller.phase == "confirming" or Seller.phase=="sync" then
-				return
-			end
+	track(EventRemote.OnClientEvent:Connect(function(kind,packet)
+		if Seller.phase=="idle" then return end
+		if kind=="donutMenu" and type(packet)=="table" and packet.selling==true then
 			handleMenu(packet)
-		elseif kind == "donutClose" and Seller.phase ~= "opening" then
-			if Seller.phase=="confirming" then
-				Seller.phase,Seller.sentAt="sync",os.clock()
-			elseif Seller.phase~="sync" then
-				sellFinish("Меню закрыто до подтверждения продажи",true)
-			end
+		elseif kind=="donutClose" and Seller.phase~="opening" then
+			if Seller.phase=="confirming" then Seller.phase,Seller.sentAt="sync",os.clock()
+			elseif Seller.phase~="sync" then Seller.fail("Продажа: меню закрыто до подтверждения") end
 		end
 	end))
 end
 
 local function sellTick()
-	local now = os.clock()
-	if Seller.phase == "idle" then
-		return
+	local now=os.clock()
+	if Seller.phase=="idle" then return end
+	releaseKeys()
+	local screen=ui and ui.screen
+	local packet=screen and screen.donut and screen.packet
+	if type(packet)=="table" and packet.selling==true and (Seller.token==nil or packet.token==Seller.token) then
+		Seller.sawScreen=true
+		handleMenu(packet)
+	elseif Seller.phase=="confirming" and Seller.sawScreen and not screen then
+		Seller.phase,Seller.sentAt="sync",now
 	end
 	if Seller.phase=="sync" then
-		local left=Loot.snapshot()[Seller.item] or 0
-		if left<Seller.before and Seller.before-left<=Seller.budget and left>=(Loot.reserve[Seller.item] or 0) then
-			sellFinish(("После /sell: %s, было %d, осталось %d"):format(Seller.item,Seller.before,left),false)
+		local counts=Loot.snapshot()
+		local sold,valid=0,true
+		for id,n in Seller.staged do
+			local left=counts[id] or 0
+			if Seller.before[id]-left~=n or left<(Loot.reserve[id] or 0) then valid=false break end
+			sold+=n
+		end
+		if valid and sold>0 and not screen and not menuIsOpen() then
+			sellFinish("Продажа подтверждена: "..sold.." предметов",false)
 		elseif now-Seller.sentAt>CONFIG.SellStepTimeout then
-			sellFinish("Продажа не подтверждена инвентарём",true)
+			Seller.fail("Продажа: без подтверждения инвентаря")
 		end
 		return
 	end
-	if Seller.phase == "opening" and now - Seller.startedAt > CONFIG.SellMenuTimeout then
-		sellFinish("меню продажи не открылось, пауза " .. CONFIG.SellFailCooldown .. " с", true)
-	elseif (Seller.phase == "moving" or Seller.phase == "confirming") and now - Seller.sentAt > CONFIG.SellStepTimeout then
-		if Seller.phase == "confirming" then
-			sellFinish("Нет подтверждения закрытия /sell, проверь меню",true)
-		else
-			sellFinish("сервер не ответил на перенос предмета", true)
-		end
+	if Seller.phase=="opening" and now-Seller.startedAt>CONFIG.SellMenuTimeout then
+		Seller.fail("Продажа: меню не открылось")
+	elseif (Seller.phase=="moving" or Seller.phase=="confirming") and now-Seller.sentAt>CONFIG.SellStepTimeout then
+		Seller.fail(Seller.phase=="moving" and "Продажа: сервер не принял перенос; возвращаюсь к копке" or "Продажа: сервер не подтвердил сделку")
+	elseif now-Seller.startedAt>90 then
+		Seller.fail("Продажа: истёк общий таймер")
 	end
 end
 
@@ -2070,7 +2101,7 @@ local function sellCheck(now)
 		if st.count<=surplus then best=id return true end
 		if not splitSlot then splitSlot,splitAmount=slot,surplus end
 	end,9,44)
-	if best then startSell(best) return true end
+	if best then return startSell() end
 	if splitSlot then
 		local st=InventoryClient.slots[splitSlot]
 		releaseKeys()
@@ -2513,10 +2544,8 @@ end
 ---------------------------------------------------------------------------
 -- Задачи: майн, хорус, бегство
 ---------------------------------------------------------------------------
-local lastStatusText = ""
 local function statusOnce(text)
-	if text ~= lastStatusText then
-		lastStatusText = text
+	if text ~= Panel.lastStatus then
 		setStatus(text)
 	end
 end
@@ -2597,7 +2626,11 @@ function Explore.choose(c,x,y,z,now)
 		if seen then value-=100+math.max(0,20-(Explore.serial-seen)) end
 		if not best or value>score then best,score,length=id,value,n end
 	end
-	if not best or (used[best] or 0)>=2 then return nil end
+	if not best then return nil end
+	if (used[best] or 0)>=2 then
+		Explore.edges[key]={}
+		return nil
+	end
 	return best,length
 end
 
@@ -2945,7 +2978,7 @@ end
 
 local function exploreTick(c, dt, now)
 	local x,y,z=curCell(c)
-	if not world_isLoaded(c.world,x,z) then releaseKeys() return end
+	if not world_isLoaded(c.world,x,z) then releaseKeys() statusOnce("Текущий чанк не загружен · жду") return end
 	if not Explore.goal or Nav.goal~=Explore.goal then
 		if now<Explore.waitUntil then releaseKeys() return end
 		if not Explore.next(c,now) then
@@ -3309,7 +3342,7 @@ function Retry.confirm(c,dt,now)
 	if not isPassable(clsLive(c.world,p.x,p.y,p.z)) then
 		if p.empty and c.world:getBlock(p.x,p.y,p.z)==p.id then
 			p.empty=nil
-			Retry.waiting,Retry.untilAt,Retry.countdown=p,now,nil
+			Retry.wait(p,now,0)
 			return true
 		end
 		if now-p.at>2.5 then Retry.last=nil end
@@ -3333,20 +3366,32 @@ function Retry.tick(c,dt,now)
 		return false
 	end
 	Nav.stepAt,Nav.moveAt,Miner.lastCloser=now,now,now
-	if now<Retry.untilAt then
-		local left=math.ceil(Retry.untilAt-now)
-		if left~=Retry.countdown then
-			Retry.countdown=left
-			setStatus("Загрузка участка  ·  "..left.." с")
-		end
-		return true
-	end
-	if not world_isLoaded(c.world,p.x,p.z) then
-		Retry.untilAt=now+Retry.delay
-		return true
-	end
 	if c.frozen or c.uiBlocked or menuIsOpen() or (ui and ui.screen) or UserInputService:GetFocusedTextBox()
-		or Seller.phase~="idle" or Craft.running then return true end
+		or Seller.phase~="idle" or Craft.running then
+		releaseKeys()
+		statusOnce("Копка приостановлена: игра или меню блокирует ввод")
+		return true
+	end
+	if now<Retry.untilAt then
+		releaseKeys()
+		statusOnce("Загрузка участка  ·  "..math.ceil(Retry.untilAt-now).." с")
+		return true
+	end
+	local function reroute()
+		Nav.blockCell(p.x,p.y,p.z)
+		Retry.clear()
+		releaseKeys()
+		dropTarget(30)
+		Explore.goal=nil
+		setStatus("Участок не отвечает · выбираю другой проход")
+		return true
+	end
+	if (Retry.rounds or 0)>Retry.maxRounds then return reroute() end
+	if not world_isLoaded(c.world,p.x,p.z) then
+		if Retry.rounds>=Retry.maxRounds then return reroute() end
+		Retry.wait(p,now)
+		return true
+	end
 	local cl=clsLive(c.world,p.x,p.y,p.z)
 	local _,tier=bestTool("pickaxe")
 	if isPassable(cl) then
@@ -3358,28 +3403,18 @@ function Retry.tick(c,dt,now)
 	end
 	if tier<(p.mode=="Mine" and CONFIG.NeedPickTier or CONFIG.Netherite.tier)
 		or c.world:getBlock(p.x,p.y,p.z)~=p.id or dangerNearLive(c.world,p.x,p.y,p.z)
-		or (c.sim.x-p.x-.5)^2+(c.sim.y-p.y)^2+(c.sim.z-p.z-.5)^2>25 then
-		Retry.clear()
-		releaseKeys()
-		dropTarget(nil)
-		return true
-	end
+		or (c.sim.x-p.x-.5)^2+(c.sim.y-p.y)^2+(c.sim.z-p.z-.5)^2>25 then return reroute() end
 	if Retry.countdown~=0 then
-		setStatus("Повторная копка  ·  "..p.x.."  "..p.y.."  "..p.z)
+		setStatus("Повторная копка  ·  "..Retry.rounds.."/"..Retry.maxRounds)
 		Retry.countdown=0
 	end
 	releaseMove()
 	Dig.tool="pickaxe"
 	local result=digCell(c,dt,p.x,p.y,p.z)
 	if result=="digging" and Dig.attempt>0 then
-		Retry.untilAt,Retry.countdown=now+Retry.delay,nil
-		releaseKeys()
-		digReset()
-	elseif result=="stalled" or result=="unsafe" then
-		Retry.clear()
-		releaseKeys()
-		dropTarget(30)
-	end
+		if Retry.rounds>=Retry.maxRounds then return reroute() end
+		Retry.wait(p,now)
+	elseif result=="stalled" or result=="unsafe" then return reroute() end
 	return true
 end
 if EventRemote and EventRemote:IsA("RemoteEvent") then
@@ -3632,15 +3667,17 @@ track(RunService.Heartbeat:Connect(function(dt)
 		end
 	end
 
+	Retry.poll(now)
 	sellTick()
 	local currentHealth=LP:GetAttribute("MC_Health")
 	if CONFIG.StopAtHealth and type(currentHealth)=="number" and currentHealth<=CONFIG.StopAtHealth and (State.Eat or State.Mine or State.Netherite or State.Chorus) then stopAll() return end
+	if Seller.phase~="idle" then return end
 	if Eat.tick(c,now) then return end
 	if Chorus.phase~="idle" then
 		Chorus.rtp(c,now)
 		return
 	end
-	if not Retry.waiting and not State.Fly and not Flight.wings and State.Sell and Seller.phase == "idle" and not Craft.running and not menuIsOpen()
+	if not Retry.waiting and not (Retry.last and (Retry.last.empty or not world_isLoaded(c.world,Retry.last.x,Retry.last.z))) and not State.Fly and not Flight.wings and State.Sell and Seller.phase == "idle" and not Craft.running and not menuIsOpen()
 		and not c.frozen and not c.uiBlocked and not (ui and ui.screen) and now - lastSellCheck >= 1 then
 		lastSellCheck = now
 		if sellCheck(now) then return end
@@ -3675,6 +3712,7 @@ track(RunService.Heartbeat:Connect(function(dt)
 	if not (State.Netherite and inNether()) then craftCheck(now) end
 	if active and not Craft.running and (c.frozen or c.uiBlocked or menuIsOpen() or UserInputService:GetFocusedTextBox() or (ui and ui.screen)) then
 		releaseKeys()
+		statusOnce("Копка приостановлена: ожидание игры / закрытия меню")
 		return
 	end
 	if active and InventoryClient.carried then releaseKeys() return end
