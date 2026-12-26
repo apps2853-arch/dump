@@ -1,6 +1,6 @@
 --!nocheck
 --[[
-	LUCID • Miner v11 | Luau | исходник diamond_xray_miner_v6.lua
+	LUCID • Miner v12 | Luau | исходник diamond_xray_miner_v6.lua
 	Авто-майн и авто-незерит продолжают тоннель на текущей высоте без разворотов по таймеру.
 	Если нет безопасной клетки, работа приостанавливается. Учитываются только загруженные блоки.
 	Карта X/Z показывает последние точки сессии, счётчик добычи использует прирост инвентаря.
@@ -364,9 +364,6 @@ end
 local function setStatus(text)
 	Panel.lastStatus=text
 	say(text)
-	if statusLabel then
-		statusLabel.Text = text
-	end
 end
 
 -- InputBus.key/mouse идемпотентны (повтор того же состояния ничего не делает), поэтому кэш нажатий не нужен:
@@ -410,7 +407,20 @@ end))
 track(UserInputService.WindowFocused:Connect(function() Panel.focused=true end))
 
 local function refreshUi()
-	if Panel.paint then Panel.paint() end
+	Panel.dirty=true
+end
+-- UI errors never propagate into mining / watchdog recovery.
+function Panel.guard(where,fn,...)
+	local ok,err=pcall(fn,...)
+	if not ok then
+		local now=os.clock()
+		Panel.errors=Panel.errors or {}
+		if now-(Panel.errors[where] or -math.huge)>=5 then
+			Panel.errors[where]=now
+			say("Интерфейс ("..where.."): "..tostring(err))
+		end
+	end
+	return ok
 end
 
 -- Мир
@@ -752,7 +762,6 @@ end
 local function clearPath()
 	Render.route, Render.from, Render.first, Render.drawAt, Render.lastCamera = nil, nil, nil, nil, nil
 	table.clear(Render.segments)
-	hideLines(0)
 end
 
 local function drawPath(path, from, sx, sy, sz)
@@ -2239,7 +2248,6 @@ local Craft = {
 function Craft.status(msg)
 	if Craft.note == msg then return end
 	Craft.note = msg
-	if Craft.label then Craft.label.Text = msg end
 	if msg ~= "" then say("крафт:", msg) end
 end
 
@@ -3148,6 +3156,37 @@ local function minerTick(c, dt, now)
 	exploreTick(c, dt, now)
 end
 
+-- InventoryClient.click(slot, hotbarIndex, 2): normal hotbar swap.
+-- Move only to a free slot or replace a weaker pickaxe; never discard an item.
+function Miner.prepareNetherPick(now)
+	if not InventoryClient.ready or InventoryClient.carried or InventoryClient.mode=="spectator"
+		or menuIsOpen() or (ui and (ui.screen or ui.container)) then return false,"Жду свободный инвентарь" end
+	local src,tier=bestTool("pickaxe",9,35)
+	if not src or tier<CONFIG.Netherite.tier then return false,nil end
+	if now<(Miner.pickRetryAt or 0) then return false,"Жду подтверждение выбора кирки" end
+	local dest
+	for i=36,44 do if not InventoryClient.slots[i] then dest=i break end end
+	if not dest then
+		for i=36,44 do
+			local st=InventoryClient.slots[i]
+			local t=st and toolTier(normId(st.id),"pickaxe") or 0
+			if t>0 and t<tier then dest=i break end
+		end
+	end
+	if not dest then return false,"Освободи слот хотбара для алмазной/незеритовой кирки" end
+	local folder=MC:FindFirstChild("Remotes")
+	if not folder or not folder:FindFirstChild("InvClick") then return false,"Жду Remotes.InvClick" end
+	Miner.pickRetryAt=now+2
+	local expected=normId(InventoryClient.slots[src].id)
+	local ok=pcall(InventoryClient.click,InventoryClient,src,dest-36,2)
+	local st=InventoryClient.slots[dest]
+	if not ok or not st or normId(st.id)~=expected or toolTier(expected,"pickaxe")<CONFIG.Netherite.tier then
+		return false,"Перенос кирки не подтверждён"
+	end
+	selectSlotIndex(dest)
+	return true,"Кирка перенесена в хотбар · жду следующий кадр"
+end
+
 local function netheriteTick(c,dt,now)
 	if not inNether() then
 		if Miner.target and Miner.target.k=="debris" then dropTarget(nil) end
@@ -3155,15 +3194,18 @@ local function netheriteTick(c,dt,now)
 		statusOnce("Авто-незерит: нужно быть в Незере")
 		return
 	end
-	local _,tier=bestTool("pickaxe")
+	local slot,tier=bestTool("pickaxe")
 	if tier<CONFIG.Netherite.tier then
 		dropTarget(nil)
 		Explore.goal=nil
 		releaseKeys()
+		local _,note=Miner.prepareNetherPick(now)
+		if note then statusOnce("Авто-незерит: "..note) return end
 		local owned=pickTierOwned()
-		statusOnce(owned>=CONFIG.Netherite.tier and "Авто-незерит: перенеси алмазную/незеритовую кирку в хотбар" or "Авто-незерит: нужна алмазная или незеритовая кирка")
+		statusOnce(owned>=CONFIG.Netherite.tier and "Авто-незерит: перенеси кирку из второй руки в хотбар" or "Авто-незерит: нужна алмазная или незеритовая кирка")
 		return
 	end
+	selectSlotIndex(slot)
 	if harvestTick(c,dt,now,"debris","pickaxe") then
 		Explore.goal=nil
 	else
@@ -3253,9 +3295,7 @@ local Flight = { speeds = {0.5, 1, 1.5, 2, 3, 4}, index = 2, sim = nil }
 -- TouchContext.look и PlayerPhysics.tick: прыжок при падении раскрывает элитры.
 -- Ускорение запрашиваем обычным нажатием «Использовать» с ракетой в руке.
 function Flight.showAction()
-	if Flight.button then
-		Flight.button.Text=Flight.wings and "Ракета ↑ (−1)" or ("Скорость ×%g"):format(Flight.speeds[Flight.index])
-	end
+	Flight.actionText=Flight.wings and "Ракета ↑ (−1)" or ("Скорость ×%g"):format(Flight.speeds[Flight.index])
 end
 
 function Flight.boost()
@@ -3641,6 +3681,7 @@ local function setFlag(k, on)
 			clearMarkers()
 		end
 	elseif k == "Mine" or k == "Chorus" or k == "Netherite" then
+		Miner.pickRetryAt=0
 		releaseKeys()
 		if k=="Mine" or k=="Netherite" then
 			Scanner.running,Scanner.ready,Scanner.found=nil,false,{}
@@ -3944,7 +3985,7 @@ track(UserInputService.InputBegan:Connect(function(input, processed)
 	local kc = input.KeyCode
 	local hk = CONFIG.Hotkeys
 	if kc == hk.Menu and Panel.toggle then
-		Panel.toggle()
+		Panel.guard("menu",Panel.toggle)
 	elseif kc == hk.StopAll then
 		stopAll()
 	elseif kc == hk.Xray then
@@ -3969,36 +4010,21 @@ end))
 ---------------------------------------------------------------------------
 -- Панель
 ---------------------------------------------------------------------------
+-- Ordinary per-player UI only. CoreGui/gethui can produce capability-denied Instances
+-- in normal Heartbeat callbacks (reported by the user in Delta).
 local function attachGui(g)
-	local getters = {}
-	if type(gethui) == "function" then
-		table.insert(getters, function()
-			return gethui()
-		end)
-	end
-	table.insert(getters, function()
-		return game:GetService("CoreGui")
+	local ok,parent=pcall(function()
+		return LP:FindFirstChild("PlayerGui") or LP:WaitForChild("PlayerGui",10)
 	end)
-	table.insert(getters, function()
-		return LP:WaitForChild("PlayerGui", 10)
-	end)
-	for _, get in getters do
-		local ok, parent = pcall(get)
-		if ok and parent then
-			local okSet = pcall(function()
-				g.Parent = parent
-			end)
-			if okSet and g.Parent == parent then
-				return true
-			end
-		end
-	end
-	return false
+	if not ok or not parent then return false end
+	local attached=pcall(function() g.Parent=parent assert(g.Parent==parent) end)
+	return attached
 end
 
 -- LUCID • общие стили, отдельные окна меню и карты.
 local function buildGui()
 	local g=Instance.new("ScreenGui")
+	Panel.buildRoot=g
 	g.Name="LUCID"
 	g.ResetOnSpawn=false
 	g.DisplayOrder=999
@@ -4052,7 +4078,7 @@ local function buildGui()
 	end
 	local function button(parent,x,y,w,h,str,bg,fg,callback)
 		local v=text(make("TextButton",parent,x,y,w,h,bg,4),str,13,fg,true,bold)
-		track(v.Activated:Connect(function() if not destroyed then callback() end end))
+		track(v.Activated:Connect(function() if not destroyed then Panel.guard("button",callback) end end))
 		return v
 	end
 	local function logo(parent,x,y)
@@ -4080,8 +4106,8 @@ local function buildGui()
 			local s=root.AbsoluteSize
 			place(orig.X.Offset+orig.X.Scale*s.X,orig.Y.Offset+orig.Y.Scale*s.Y)
 		end
-		track(root:GetPropertyChangedSignal("AbsoluteSize"):Connect(fit))
-		task.defer(function() if not destroyed and root.Parent then fit() end end)
+		track(root:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() Panel.guard("layout",fit) end))
+		task.defer(function() if not destroyed then Panel.guard("layout",function() if root.Parent then fit() end end) end end)
 		local grip=box(frame,0,0,w-55,52)
 		grip.Active=true
 		local drag,start,from
@@ -4109,7 +4135,7 @@ local function buildGui()
 	box(main,0,0,600,3,accent,1)
 	logo(main,18,14)
 	label(main,61,7,180,35,"L U C I D",24,bright,false,bold)
-	label(main,62,38,195,18,"Miner  /  v11",11,muted)
+	label(main,62,38,195,18,"Miner  /  v12",11,muted)
 	local headline=label(main,304,16,224,31,"Добыча",17,muted,false,bold)
 	headline.TextXAlignment=Enum.TextXAlignment.Right
 	-- Persistent horizontal watermark, deliberately independent of the menu layout.
@@ -4120,7 +4146,7 @@ local function buildGui()
 	stroke(badge,edge)
 	box(badge,0,0,4,34,accent,1)
 	label(badge,13,0,70,34,"LUCID",15,bright,false,bold)
-	label(badge,82,0,30,34,"11",11,accent,true,bold)
+	label(badge,82,0,30,34,"12",11,accent,true,bold)
 	box(badge,117,6,1,22,edge)
 	local badgeInfo=label(badge,126,0,98,34,"Ожидание",11,muted,false,bold)
 	box(badge,229,6,1,22,edge)
@@ -4213,11 +4239,11 @@ local function buildGui()
 		for k,obj in buttons do
 			local on=State[k]==true
 			if obj.last==on then continue end
-			obj.last=on
 			obj.indicator.BackgroundColor3=on and obj.tint or edge
 			obj.sw.Text=on and "ВКЛ" or "ВЫКЛ"
 			obj.sw.TextColor3=on and base or muted
 			Tween:Create(obj.sw,TweenInfo.new(0.16),{BackgroundColor3=on and obj.tint or sub}):Play()
+			obj.last=on
 		end
 	end
 
@@ -4341,12 +4367,20 @@ local function buildGui()
 	selectPage("Farm")
 	local elapsed,frames=0,0
 	track(RunService.Heartbeat:Connect(function(dt)
-		if destroyed then return end
+		if destroyed or not statusLabel or not Panel.paint then return end
 		elapsed+=dt
 		frames+=1
 		if elapsed<0.25 then return end
-		fps.Text=math.round(frames/elapsed).." FPS"
+		local frameRate=math.round(frames/elapsed)
 		elapsed,frames=0,0
+		Panel.guard("status",function() statusLabel.Text=Panel.lastStatus or "Ожидание" end)
+		Panel.guard("controls",function()
+			Panel.paint()
+			if Craft.label then Craft.label.Text=Craft.note~="" and Craft.note or "Железная кирка" end
+			if Flight.button then Flight.button.Text=Flight.actionText or "Скорость ×1" end
+		end)
+		Panel.guard("telemetry",function()
+		fps.Text=frameRate.." FPS"
 		counts.Mine.Text=("%d алм."):format(Farm.rows.Mine.amount)
 		counts.Netherite.Text=("%d облом."):format(Farm.rows.Netherite.amount)
 		local r=Farm.active
@@ -4363,7 +4397,8 @@ local function buildGui()
 			local row=Farm.rows[page]
 			settingsStats[page].Text=("%d    /    %s"):format(row.amount,clock(row.elapsed))
 		end
-		if mapRoot.Enabled then paintMap() end
+		end)
+		Panel.guard("map",function() if mapRoot.Enabled then paintMap() end end)
 	end))
 	if not attachGui(mapRoot) then warn("[LUCID] карта не подключена") end
 	return g
@@ -4376,7 +4411,7 @@ destroy = function()
 	Eat.stop()
 	if Seller.phase~="idle" then sellFinish("Продажа остановлена",true) end
 	Retry.clear()
-	if Panel.mapGui then Panel.mapGui:Destroy() Panel.mapGui=nil end
+	if Panel.mapGui then pcall(function() Panel.mapGui:Destroy() end) Panel.mapGui=nil end
 	Farm.pause()
 	Craft.abort = true
 	pcall(Craft.closeOwn)
@@ -4385,7 +4420,7 @@ destroy = function()
 		local index = table.find(ControllerClass.preTick, Flight.input)
 		if index then table.remove(ControllerClass.preTick,index) end
 	end
-	if Render.overlay then Render.overlay:Destroy() end
+	if Render.overlay then pcall(function() Render.overlay:Destroy() end) end
 	for k in State do
 		State[k] = false
 	end
@@ -4415,7 +4450,7 @@ end
 
 genv.__MC_DiamondXray = { destroy = destroy }
 
-do
+Panel.guard("route setup",function()
 	local overlay = Instance.new("ScreenGui")
 	overlay.Name = "LucidRoute"
 	overlay.IgnoreGuiInset = true
@@ -4425,11 +4460,21 @@ do
 	if attachGui(overlay) then
 		Render.overlay = overlay
 		track(RunService.RenderStepped:Connect(function()
-			local ok,err=pcall(paintPath)
+			if Render.retryAt and os.clock()<Render.retryAt then return end
+			local ok,err=pcall(function()
+				if Render.retryAt then
+					Render.overlay.Enabled=true
+					Render.retryAt=nil
+				end
+				paintPath()
+			end)
 			if not ok then
 				Render.lastCamera=nil
-				for _,line in Render.lines do line.Visible=false end
+				for _,line in Render.lines do pcall(function() line.Visible=false end) end
 				Render.used=0
+				Render.retryAt=os.clock()+1
+				-- Do not try to elevate capabilities or access a protected GUI.
+				pcall(function() Render.overlay.Enabled=false end)
 				if not Render.errAt or os.clock()-Render.errAt>5 then Render.errAt=os.clock() say("Ошибка отрисовки пути:",tostring(err)) end
 			end
 		end))
@@ -4437,19 +4482,22 @@ do
 		overlay:Destroy()
 		warn("[LUCID] не удалось подключить экран маршрута")
 	end
-end
+end)
 
 if CONFIG.Gui.Enabled then
-	gui = buildGui()
-	if not attachGui(gui) then
-		warn("[LUCID] панель не закрепилась ни в gethui, ни в CoreGui, ни в PlayerGui: работают только горячие клавиши")
-		gui:Destroy()
+	local built,result=pcall(buildGui)
+	if built then gui=result end
+	if not built or not attachGui(gui) then
+		warn("[LUCID] PlayerGui недоступен: горячие клавиши остаются активны",built and "" or tostring(result))
+		if Panel.buildRoot then pcall(function() Panel.buildRoot:Destroy() end) end
+		if Panel.mapGui then pcall(function() Panel.mapGui:Destroy() end) Panel.mapGui=nil end
 		Panel.paint,Panel.toggle=nil,nil
-		gui = nil
-		statusLabel = nil
-		Craft.label, Flight.button = nil, nil
+		gui=nil
+		statusLabel=nil
+		Craft.label,Flight.button=nil,nil
 		table.clear(buttons)
 	end
+	Panel.buildRoot=nil
 end
 
 refreshUi()
