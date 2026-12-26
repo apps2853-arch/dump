@@ -1,6 +1,6 @@
 --!nocheck
 --[[
-	LUCID • Miner v18 Premium | Luau | исходник diamond_xray_miner_v6.lua
+	LUCID • Miner v19 Premium | Luau | исходник diamond_xray_miner_v6.lua
 	Авто-майн и авто-незерит продолжают тоннель на текущей высоте без разворотов по таймеру.
 	Если нет безопасной клетки, работа приостанавливается. Учитываются только загруженные блоки.
 	Карта X/Z показывает последние точки сессии, счётчик добычи использует прирост инвентаря.
@@ -32,7 +32,7 @@ local CONFIG = {
 		colors={ESPChest=Color3.fromRGB(255,185,65),ESPBarrel=Color3.fromRGB(90,220,150),ESPEnderChest=Color3.fromRGB(185,110,255)},
 		hex={ESPChest="#FFB941",ESPBarrel="#5ADC96",ESPEnderChest="#B96EFF"}},
 	PlayerESP = {radius=96,maxMarkers=64,freshness=4,color=Color3.fromRGB(255,215,128)},
-	Aura = {maxReach=6,freshness=1.2,planFreshness=.3,replyWindow=1.5}, -- local limits, not server offsets
+	Aura = {maxReach=6,freshness=1.2,planFreshness=.3,replyWindow=1.5,fastCharge=.92,syncFreshness=.12,syncAngle=8,syncMove=.45}, -- local settings; fastCharge is not a measured server critical threshold
 	GravelSettleSec = .35,
 	ScanInterval = 1.0,
 	ScanBudgetMs = 3,
@@ -381,7 +381,7 @@ end
 ---------------------------------------------------------------------------
 -- Состояние, ввод, интерфейс
 ---------------------------------------------------------------------------
-local State = { Xray = false, Mine = false, Sell = true, AntiDie = false, Eat = false, Craft = false, Chorus = false, Netherite = false, Fly = false, Path = CONFIG.ShowPath, StorageESP=false, ESPTracers=false, ESPChest=true, ESPBarrel=true, ESPEnderChest=true, KillAura=false, SilentAim=true, PlayerESP=false, PlayerNames=true, PlayerBoxes=true }
+local State = { Xray = false, Mine = false, Sell = true, AntiDie = false, Eat = false, Craft = false, Chorus = false, Netherite = false, Fly = false, Path = CONFIG.ShowPath, StorageESP=false, ESPTracers=false, ESPChest=true, ESPBarrel=true, ESPEnderChest=true, KillAura=false, SilentAim=true, AuraFast=true, PlayerESP=false, PlayerNames=true, PlayerBoxes=true }
 local connections = {}
 local destroyed = false
 local gui, statusLabel, buttons = nil, nil, {}
@@ -4397,6 +4397,13 @@ do
 		if not validNumber(charge) or not validNumber(delay) or delay<=0 or charge<0 or charge>1 then return end
 		return charge,delay/20
 	end
+	function P.minCharge()
+		return State.AuraFast and CONFIG.Aura.fastCharge or 1
+	end
+	function P.ready(charge,delay,now)
+		local required=P.minCharge()
+		return charge~=nil and delay~=nil and charge+1e-8>=required and now+1e-8>=math.max(P.nextSwing,P.lastSwing+delay*required)
+	end
 	function P.record(c,id,r,now,age)
 		if type(id)~="number" or id==LP.UserId or type(r)~="table" or not r.rig or not r.rig.Parent or not P.available() then return end
 		if not (validNumber(r.x) and validNumber(r.y) and validNumber(r.z) and validNumber(r.seen) and validNumber(r.flags))
@@ -4505,7 +4512,7 @@ do
 	function P.detach()
 		local owner,wrapper,original=P.owner,P.wrapper,P.original
 		P.owner,P.wrapper,P.original=nil,nil,nil
-		P.plan=nil
+		P.plan,P.sync=nil,nil
 		if owner and owner.onTick==wrapper then owner.onTick=original end
 	end
 	function P.reset()
@@ -4562,13 +4569,13 @@ do
 		if not (charge and delay and weapon and remote) then P.note="Жду боевые модули игры" return end
 		local phase,note=P.phase(c)
 		if not phase then P.note=note return end
-		if charge<1 or now<P.nextSwing or now-P.lastSwing<delay then
+		if not P.ready(charge,delay,now) then
 			P.note=("КД · %d%%"):format(math.round(charge*100))
 			return
 		end
 		-- Revalidate immediately before using the single normal Pvp swing.
 		if ControllerClass.others[prepared.id]~=prepared.record or not P.attackBox(c,prepared.id,prepared.record,now) then return end
-		P.lastSwing,P.nextSwing=now,now+delay
+		P.lastSwing,P.nextSwing=now,now+delay*P.minCharge()
 		-- SurvivalClient.swing supplies the normal visible swing/animation.
 		-- SmpClient sends PvP("swing", direction); HUD observes "attack".
 		inter.survival:swing()
@@ -4576,6 +4583,34 @@ do
 		P.sent+=1
 		if type(Bus.emit)=="function" then Bus.emit("attack",nil) end
 		P.note=phase=="critical" and "Удар в падении · отправлен" or (phase=="ground" and weapon:match("_sword$") and "Отправлен удар мечом" or "Отправлен удар")
+		return true
+	end
+	-- State packets remain at the original 10 Hz. An earlier swing is allowed
+	-- only when the last sent combat orientation and current phase still match.
+	-- No extra PlayerState packets or altered physics/cooldown attributes.
+	function P.rememberSync(c,prepared,now)
+		local phase=P.phase(c)
+		P.sync={owner=c,world=c.world,record=prepared.record,id=prepared.id,dir=prepared.dir,at=now,tick=c.ticks,
+			phase=phase,x=c.sim.x,y=c.sim.y,z=c.sim.z}
+	end
+	function P.trySynced(c,now)
+		if not State.AuraFast or not P.canAct(c) or not P.plan then return false end
+		local sync=P.sync
+		if not sync or sync.owner~=c or sync.world~=c.world or sync.id~=P.plan.id or sync.record~=P.plan.record
+			or not validNumber(c.ticks) or c.ticks<sync.tick or c.ticks-sync.tick>1
+			or now<sync.at or now-sync.at>CONFIG.Aura.syncFreshness then return false end
+		local charge,delay=P.meter()
+		if not P.ready(charge,delay,now) then return false end
+		local phase=P.phase(c)
+		if not phase or phase~=sync.phase then return false end
+		local s=c.sim
+		if (s.x-sync.x)^2+(s.y-sync.y)^2+(s.z-sync.z)^2>CONFIG.Aura.syncMove^2 then return false end
+		local prepared=P.prepare(c,now)
+		if not prepared then return false end
+		local a,b=sync.dir,prepared.dir
+		local dot=a.X*b.X+a.Y*b.Y+a.Z*b.Z
+		if dot<math.cos(math.rad(CONFIG.Aura.syncAngle)) then return false end
+		return P.trySwing(c,prepared,now)==true
 	end
 	function P.bind(c)
 		if P.owner==c and c.onTick==P.wrapper then return true end
@@ -4585,13 +4620,19 @@ do
 		local wrapper
 		wrapper=function(owner,...)
 			-- Main.onTick transmits PlayerState on even physics ticks (20 Hz).
-			-- Only these existing packets use the combat orientation; preserve the
-			-- game's position, flags, correction sequence and ordinary tick callback.
-			local prepared
-			if P.owner==owner and P.wrapper==wrapper and type(owner.ticks)=="number" and owner.ticks%2==0 then
-				local ok,result=pcall(P.prepare,owner,os.clock())
-				if ok then prepared=result else P.note="Ошибка подготовки боя" end
+			-- Keep the existing packet and orientation behavior on those ticks.
+			local active=P.owner==owner and P.wrapper==wrapper and validNumber(owner.ticks)
+			if not active then return original(owner,...) end
+			if owner.ticks%2~=0 then
+				local result=table.pack(original(owner,...))
+				local ok,err=pcall(P.trySynced,owner,os.clock())
+				if not ok then P.note="Ошибка отправки" say("Kill Aura:",tostring(err)) end
+				return table.unpack(result,1,result.n)
 			end
+			P.sync=nil
+			local prepared
+			local ready,result=pcall(P.prepare,owner,os.clock())
+			if ready then prepared=result else P.note="Ошибка подготовки боя" end
 			if not prepared then return original(owner,...) end
 			local oldYaw,oldPitch=owner.yaw,owner.pitch
 			owner.yaw,owner.pitch=prepared.yaw,prepared.pitch
@@ -4600,7 +4641,12 @@ do
 			-- Controller.frame updates its camera. Do not change body or input.
 			if State.SilentAim or not ok then owner.yaw,owner.pitch=oldYaw,oldPitch end
 			if not ok then error(err,0) end
-			local sent,reason=pcall(P.trySwing,owner,prepared,os.clock())
+			local sent,reason=pcall(function()
+				local now=os.clock()
+				if P.owner~=owner or not P.canAct(owner) then return end
+				P.rememberSync(owner,prepared,now)
+				P.trySwing(owner,prepared,now)
+			end)
 			if not sent then P.note="Ошибка отправки" say("Kill Aura:",tostring(reason)) end
 		end
 		P.owner,P.original,P.wrapper=c,original,wrapper
@@ -4611,7 +4657,7 @@ do
 		if not State.KillAura then P.reset() return false end
 		local function idle(note) P.reset() P.note=note return false end
 		if not P.canAct(c) then return idle("Ввод занят") end
-		local charge=P.meter()
+		local charge,delay=P.meter()
 		local remote=P.remote()
 		if not (P.available() and remote and charge and type(ControllerClass.others)=="table") then return idle("Жду боевые модули игры") end
 		if not P.weapon() then return idle("Выбери меч или оружие") end
@@ -4643,9 +4689,10 @@ do
 		P.listen()
 		P.engaged,P.target=true,best.id
 		P.plan={world=c.world,record=best.record,id=best.id,at=now}
+		if P.trySynced(c,now) then return true end
 		if now-P.lastSwing>CONFIG.Aura.replyWindow and P.lastAckSwing<P.lastSwing then
 			P.note="Нет ответа сервера · "..P.sent
-		elseif charge<1 or now<P.nextSwing then
+		elseif not P.ready(charge,delay,now) then
 			P.note=("КД · %d%%"):format(math.round(charge*100))
 		elseif now-P.lastSwing>.15 then
 			P.note="Цель · "..P.name(best.id,best.identity)
@@ -4873,7 +4920,7 @@ local function stopAll()
 	Flight.reset()
 	Craft.status("")
 	for k in State do
-		if StorageCount[k]==nil and k~="ESPTracers" and k~="PlayerNames" and k~="PlayerBoxes" and k~="SilentAim" then State[k] = false end
+		if StorageCount[k]==nil and k~="ESPTracers" and k~="PlayerNames" and k~="PlayerBoxes" and k~="SilentAim" and k~="AuraFast" then State[k] = false end
 	end
 	Craft.abort = true
 	PlayerTools.reset()
@@ -5461,7 +5508,7 @@ local function buildGui()
 	box(main,189,12,1,356,rule)
 	local pages,tabs,page={},{},nil
 	local titles={Farm="Добыча",Protection="Защита",World="Мир",ESP="Блок ESP",Combat="PvP",ESPColor="Цвет подсветки",Settings="Настройки",Maps="Карты",Unload="Выход",
-		Mine="Авто-майн",Netherite="Авто-незерит",Chorus="Хорус",Craft="Автокрафт",Sell="Автопродажа",Fly="Horizon",Path="Маршрут",Xray="X-Ray",Eat="Автоеда",AntiDie="Anti Die",StorageESP="Подсветка блоков",ESPTracers="Трассеры",ESPChest="Сундуки",ESPBarrel="Бочки",ESPEnderChest="Эндер-сундуки",KillAura="Kill Aura",SilentAim="Silent Aim",PlayerESP="Player ESP",PlayerNames="Неймтеги",PlayerBoxes="Боксы"}
+		Mine="Авто-майн",Netherite="Авто-незерит",Chorus="Хорус",Craft="Автокрафт",Sell="Автопродажа",Fly="Horizon",Path="Маршрут",Xray="X-Ray",Eat="Автоеда",AntiDie="Anti Die",StorageESP="Подсветка блоков",ESPTracers="Трассеры",ESPChest="Сундуки",ESPBarrel="Бочки",ESPEnderChest="Эндер-сундуки",KillAura="Kill Aura",SilentAim="Silent Aim",AuraFast="Быстрый КД",PlayerESP="Player ESP",PlayerNames="Неймтеги",PlayerBoxes="Боксы"}
 	local heading=label(main,211,4,246,52,"Добыча",25,bright,false,bold)
 	local function selectPage(name)
 		if page==name then return end
@@ -5553,11 +5600,12 @@ local function buildGui()
 	Flight.button=button(pages.World,0,162,288,45,Flight.actionText or "Скорость ×1",sub,accent,Flight.cycle)
 	Flight.button.Name="FlightSpeed"
 	local combat=pages.Combat
-	toggle(combat,"KillAura",0,38)
-	toggle(combat,"SilentAim",38,38)
-	toggle(combat,"PlayerESP",76,38)
-	toggle(combat,"PlayerNames",114,38)
-	toggle(combat,"PlayerBoxes",152,38)
+	toggle(combat,"KillAura",0,31)
+	toggle(combat,"SilentAim",31,31)
+	toggle(combat,"AuraFast",62,31)
+	toggle(combat,"PlayerESP",93,31)
+	toggle(combat,"PlayerNames",124,31)
+	toggle(combat,"PlayerBoxes",155,31)
 	local combatCharge=label(combat,2,191,284,21,"КД  —",13,accent)
 	local combatStatus=label(combat,2,212,284,21,"Выключена",13,muted)
 	local playerCount=label(combat,2,233,284,20,"ESP  0  ·  Отпр. 0 / отв. 0",12,muted)
@@ -5792,7 +5840,7 @@ local function buildGui()
 			end
 		elseif page=="Combat" then
 			local charge,delay=PlayerTools.meter()
-			combatCharge.Text=charge and ("КД  %d%%   ·   %.2f с"):format(math.round(charge*100),delay) or "КД  —"
+			combatCharge.Text=charge and ("КД %d%% / %d%%   ·   %.2f с"):format(math.round(charge*100),math.round(PlayerTools.minCharge()*100),delay*PlayerTools.minCharge()) or "КД  —"
 			combatStatus.Text=PlayerTools.note
 			playerCount.Text=("ESP %d  ·  Отпр. %d / отв. %d"):format(PlayerTools.count,PlayerTools.sent,PlayerTools.acks)
 		elseif page=="Protection" then
