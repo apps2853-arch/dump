@@ -1,7 +1,7 @@
 --!nocheck
 --[[
-	LUCID • Miner v25 Premium | Luau | diamond_xray_miner_v4.lua (v24, f61e4e50)
-	Netherite: Y=15 для основного тоннеля, защищённые маршруты за обломками на других уровнях.
+	LUCID • Miner v26 Premium | Luau | diamond_xray_miner_v4.lua (v25, 77e831fc)
+	Netherite: Y=15 основной тоннель, максимум Y=25, короткий поиск пути, восстановление после гравия.
 	Авторские текстуры неба, частиц и тумана. Настройки эффектов изначально выключены.
 	Авто-майн и авто-незерит продолжают тоннель на текущей высоте без разворотов по таймеру.
 	Если нет безопасной клетки, работа приостанавливается. Учитываются только загруженные блоки.
@@ -43,7 +43,7 @@ local CONFIG = {
 
 	OreNames = { "diamond_ore", "deepslate_diamond_ore" }, -- TextureIds.lua
 	-- Dump_121052588875852: BlockRegistry.txt, SurvivalItems.txt (incorrect_for_iron_tool).
-	Netherite = {names={"ancient_debris"}, item="ancient_debris", tier=4, level=15, roofScan=6, roofThickness=2, depthRanges={16,32,64}, depthNodes={3000,6500,12000}},
+	Netherite = {names={"ancient_debris"}, item="ancient_debris", tier=4, level=15, maxLevel=25, roofScan=6, roofThickness=2, depthRanges={16,32,64}, depthNodes={3000,6500,12000}},
 	NetheriteColor = Color3.fromRGB(255, 140, 50),
 	ChorusNames = { "chorus_plant", "chorus_flower" }, -- chorus_plant есть в TextureIds.lua, chorus_flower резолвится в рантайме
 
@@ -68,7 +68,8 @@ local CONFIG = {
 	MineYawRate = 270, MinePitchRate = 162, MineResponse = 17, -- градусы/с, градусы/с, 1/с
 	FirstScanWait = 0.65,
 	NetherScanInterval = 0.55, NetherTunnel = 12, NetherRetry = 6,
-	NetherNearRadius=4,NetherNearInterval=.18,NetherEscapeNodes=256,
+	NetherNearRadius=5,NetherNearInterval=.15,NetherEscapeNodes=256,
+	NetherOreNodes=900, NetherOreThink=.85, NetherStall=1.8, NetherOreStall=3, NetherGravelWait=1.2, NetherBlockRetry=.25,
 	-- Dump_121052588875852: Survival.Inventory.click, UI.Screens, Combat, UI.UIRoot.
 	-- Порог лечения и задержки выбраны локально.
 	Rescue = {lowHp=10, offhand=45, swapButton=40, swapType=2, totem="totem_of_undying", turnAfter=2.5},
@@ -627,7 +628,7 @@ local function newScan(world, ex, ey, ez, wantOre, wantChorus, wantDebris, wantS
 	local r2 = r * r
 	return coroutine.wrap(function()
 		local found = {}
-		local n = 0
+		local n,reads = 0,0
 		local x0, x1 = floor(ex - r), floor(ex + r)
 		local y0, y1 = floor(ey - r), floor(ey + r)
 		local z0, z1 = floor(ez - r), floor(ez + r)
@@ -640,11 +641,13 @@ local function newScan(world, ex, ey, ez, wantOre, wantChorus, wantDebris, wantS
 						local dy = y + 0.5 - ey
 						if dx * dx + dy * dy + dz * dz <= r2 then
 							local id = world:getBlock(x, y, z)
+							reads+=1
+							if wantDebris and reads%256==0 then coroutine.yield(false) end
 							if wantStorage and StorageSet[id] then
 								found[#found + 1] = { x=x,y=y,z=z,d=dx*dx+dy*dy+dz*dz,k=StorageSet[id],id=id }
 							elseif wantOre and OreSet[id] then
 								found[#found + 1] = { x = x, y = y, z = z, d = dx * dx + dy * dy + dz * dz, k = "ore", id = id }
-							elseif wantDebris and DebrisSet[id] then
+							elseif wantDebris and y<=CONFIG.Netherite.maxLevel and DebrisSet[id] then
 								found[#found + 1] = { x = x, y = y, z = z, d = dx * dx + dy * dy + dz * dz, k = "debris", id = id }
 							elseif wantChorus and ChorusSet[id] then
 								found[#found + 1] = { x = x, y = y, z = z, d = dx * dx + dy * dy + dz * dz, k = "chorus", id = id }
@@ -1349,8 +1352,8 @@ function Depth.roof(read,x,y,z,skip)
 	for h=2,CONFIG.Netherite.roofScan do
 		local by=y+h
 		local cl=by==skip and F_AIR or read(x,by,z)
-		if band(cl,F_UNK+F_LIQ+F_HAZ+F_FALL)~=0 then return false end
-		if solidFloor(cl) then
+		if band(cl,F_UNK+F_LIQ+F_HAZ)~=0 then return false end
+		if solidFloor(cl) and band(cl,F_FALL)==0 then
 			thick+=1
 			if thick>=CONFIG.Netherite.roofThickness then return true end
 		else thick=0 end
@@ -1373,7 +1376,7 @@ function Depth.stand(read,x,y,z)
 end
 function Depth.safe(c)
 	local x,y,z=floor(c.sim.x),floor(c.sim.y+1e-4),floor(c.sim.z)
-	return world_isLoaded(c.world,x,z) and Depth.covered(c.world,x,y,z)
+	return y<=CONFIG.Netherite.maxLevel and world_isLoaded(c.world,x,z) and Depth.covered(c.world,x,y,z)
 end
 function Depth.needsEntry(c)
 	return Depth.enrolled~=c.world or not Depth.safe(c)
@@ -1383,10 +1386,11 @@ function Depth.ready(c)
 	return y==CONFIG.Netherite.level and world_isLoaded(c.world,x,z)
 		and isPassable(clsLive(c.world,x,y,z)) and isPassable(clsLive(c.world,x,y+1,z))
 		and solidFloor(clsLive(c.world,x,y-1,z)) and band(clsLive(c.world,x,y-1,z),F_FALL)==0
-		and Depth.tunnelRoof(c.world,x,y,z)
+		and Depth.covered(c.world,x,y,z)
 end
 function Depth.edge(read,sx,sy,sz,x,y,z,kind,transfer,originY,originCovered)
 	local level=CONFIG.Netherite.level
+	if y>CONFIG.Netherite.maxLevel and (not transfer or sy<=CONFIG.Netherite.maxLevel or y>sy) then return false end
 	if not transfer then
 		if not Depth.stand(read,x,y,z) or not Depth.roof(read,sx,sy,sz) then return false end
 		-- An uphill step must leave a roof over both the current and destination cells.
@@ -1399,7 +1403,7 @@ function Depth.edge(read,sx,sy,sz,x,y,z,kind,transfer,originY,originCovered)
 	end
 	-- Permit a short vertical detour only under cover. From below, never climb past Y=15.
 	local upper=math.max(originY,level)
-	if originY>level and originCovered then upper=upper+4 end
+	if originY>level and originCovered then upper=math.min(upper+4,math.max(originY,CONFIG.Netherite.maxLevel)) end
 	if y>upper or y<math.max(MIN_Y+1,math.min(originY,level)-4) then return false end
 	if not solidFloor(read(x,y-1,z)) or band(read(x,y-1,z),F_FALL)~=0 then return false end
 	local roof=Depth.roof(read,x,y,z)
@@ -1413,7 +1417,7 @@ function Depth.edge(read,sx,sy,sz,x,y,z,kind,transfer,originY,originCovered)
 	return true
 end
 function Depth.reset()
-	Depth.goal,Depth.world,Depth.originY,Depth.originCovered,Depth.enrolled=nil,nil,nil,nil,nil
+	Depth.goal,Depth.world,Depth.originY,Depth.originCovered,Depth.enrolled,Depth.returning=nil,nil,nil,nil,nil,nil
 	Depth.seen,Depth.trail,Depth.serial={}, {},0
 	Depth.attempt,Depth.wait,Depth.last=1,0,nil
 	Depth.x,Depth.y,Depth.z=nil,nil,nil
@@ -1576,7 +1580,7 @@ local function makePlanner(world, spec)
 			if not n.closed then
 				n.closed = true
 				expansions += 1
-				if test(n.x, n.y, n.z) and (not sealed or (Depth.stand(cls,n.x,n.y,n.z) and (not spec.depthTransfer or n.y==CONFIG.Netherite.level))) then
+				if test(n.x, n.y, n.z, cls) and (not sealed or (Depth.stand(cls,n.x,n.y,n.z) and (not spec.depthTransfer or n.y==CONFIG.Netherite.level))) then
 					goalNode = n
 					break
 				end
@@ -1596,7 +1600,7 @@ local function makePlanner(world, spec)
 				if expansions >= maxNodes then
 					break
 				end
-				if expansions % 48 == 0 then
+				if expansions % (spec.ore and 24 or 48) == 0 then
 					coroutine.yield(false)
 				end
 				local x, y, z = n.x, n.y, n.z
@@ -1755,7 +1759,7 @@ local Nav = {
 }
 
 function Nav.blockCell(x, y, z)
-	Nav.blocked[key3(x, y, z)] = os.clock() + CONFIG.BlockedTtl
+	Nav.blocked[key3(x, y, z)] = os.clock() + (Depth.active() and CONFIG.NetherRetry or CONFIG.BlockedTtl)
 end
 
 function Nav.setGoal(goal)
@@ -1929,6 +1933,7 @@ function Depth.oreRoof(read,x,y,z)
 	return Depth.roof(read,x,y-1,z,y) or Depth.roof(read,x,y,z,y)
 end
 function Depth.oreReach(read,px,py,pz,x,y,z)
+	if y>CONFIG.Netherite.maxLevel or py>CONFIG.Netherite.maxLevel then return false end
 	local horiz=math.abs(px-x)+math.abs(pz-z)
 	if not (horiz==1 and (y==py or y==py+1) or horiz==0 and (y==py-1 or y==py+2)) then return false end
 	if not Depth.roof(read,px,py,pz,horiz==0 and y or nil) or not Depth.oreRoof(read,x,y,z) then return false end
@@ -2053,6 +2058,11 @@ local function digCell(c, dt, bx, by, bz, escaping)
 		if okE and ent ~= nil then
 			entityBlocks = true
 			match = false
+			if smooth then
+				aimed=true
+				local off=ALT[Dig.alt]
+				aimAt(c,tx+.5+off[1],ty+.5+off[2],tz+.5+off[3],dt)
+			end
 		end
 	end
 
@@ -2113,7 +2123,8 @@ local function digCell(c, dt, bx, by, bz, escaping)
 		-- A new falling block can settle at the previous coordinates.
 		Dig.progress=progress
 	end
-	if now-Dig.since>CONFIG.StepTimeout or now-Dig.lastActive>CONFIG.DigStallSec then
+	local stall=Depth.active() and (DebrisSet[blockId] and CONFIG.NetherOreStall or CONFIG.NetherStall) or CONFIG.DigStallSec
+	if now-Dig.since>CONFIG.StepTimeout or now-Dig.lastActive>stall then
 		setAttack(false)
 		if isPassable(clsLive(world,tx,ty,tz)) then return "digging" end
 		Dig.attempt+=1
@@ -2125,7 +2136,7 @@ local function digCell(c, dt, bx, by, bz, escaping)
 		Dig.alt=Dig.alt%#ALT+1
 		Dig.progress=nil
 		setStatus("Блок остался  ·  повтор "..Dig.attempt.."/3")
-		if not escaping and Farm.active and Retry.last and not Retry.waiting and match then Retry.wait(Retry.last,now,1,"block") end
+		if not escaping and Farm.active and Retry.last and not Retry.waiting and match then Retry.wait(Retry.last,now,Depth.active() and CONFIG.NetherBlockRetry or 1,"block") end
 	end
 	return "digging"
 end
@@ -2181,6 +2192,9 @@ local function navTick(c, dt, now)
 	end
 
 	if Nav.plan then
+		if goal.ore and now-(Nav.planAt or now)>CONFIG.NetherOreThink then
+			Nav.plan=nil releaseKeys() return "failed"
+		end
 		local t0 = os.clock()
 		repeat
 			local ok, done, path, partial = pcall(Nav.plan)
@@ -2217,10 +2231,11 @@ local function navTick(c, dt, now)
 			threats[#threats + 1] = t
 		end
 		Nav.start = { x = cx, y = cy, z = cz }
+		Nav.planAt=now
 		Nav.plan = makePlanner(world, {
 			sx = cx, sy = cy, sz = cz, test = goal.test, hx = goal.hx, hy = goal.hy, hz = goal.hz, score = goal.score,
-			blocked = Nav.blocked, threats = threats, maxNodes = goal.maxNodes, walkOnly=goal.walkOnly,
-			range=goal.range,depthTransfer=goal.depthTransfer,depthOriginY=Depth.originY,depthOriginCovered=Depth.originCovered,ore=goal.ore,
+			blocked = Nav.blocked, threats = threats, maxNodes = goal.maxNodes or (goal.ore and CONFIG.NetherOreNodes or nil), walkOnly=goal.walkOnly,
+			range=goal.range or (goal.ore and math.max(6,math.max(math.abs(cx-goal.hx),math.abs(cz-goal.hz))+6) or nil),depthTransfer=goal.depthTransfer,depthOriginY=Depth.originY,depthOriginCovered=Depth.originCovered,ore=goal.ore,
 		})
 		Nav.nextPlanAt = now + 0.4
 		return "planning"
@@ -2312,13 +2327,7 @@ local function navTick(c, dt, now)
 	-- клетки, которые надо расчистить, сверху вниз как их видит луч из глаз
 	local settling=State.Netherite and inNether()
 	if settling then
-		if Falling.step~=step then Falling.step,Falling.quietUntil=step,nil end
-		if Falling.inColumn(step.x,step.y,step.z) then
-			Falling.quietUntil=now+CONFIG.GravelSettleSec
-			releaseMove()
-			setAttack(false)
-			return "digging"
-		end
+		if Falling.step~=step then Falling.step,Falling.quietUntil,Falling.since=step,nil,nil end
 	end
 	local cells
 	if step.kind == "walk" or step.kind == "descend" then
@@ -2331,7 +2340,9 @@ local function navTick(c, dt, now)
 	for _, cell in cells do
 		local cl = clsLive(world, cell[1], cell[2], cell[3])
 		if not isPassable(cl) then
-			if settling and band(cl,F_FALL)~=0 then Falling.quietUntil=now+CONFIG.GravelSettleSec end
+			if settling and band(cl,F_FALL)~=0 then
+				Falling.quietUntil,Falling.since=now+CONFIG.GravelSettleSec,nil
+			end
 			if goal.walkOnly or band(cl, F_UNK + F_LIQ + F_HAZ + F_UNB) ~= 0 or dangerNearLive(world, cell[1], cell[2], cell[3]) then
 				setAttack(false)
 				Nav.blockCell(cell[1], cell[2], cell[3])
@@ -2357,6 +2368,22 @@ local function navTick(c, dt, now)
 	digReset()
 	if settling then
 		-- The voxel may be briefly air before the falling entity becomes a block again.
+		if Falling.inColumn(step.x,step.y,step.z) then
+			Falling.since=Falling.since or now
+			-- A still-present falling entity is not permission to move into its column.
+			-- If it remains there without settling, try a different safe route promptly.
+			if now-Falling.since>=CONFIG.NetherGravelWait then
+				releaseMove()
+				Nav.blocked[key3(step.x,step.y,step.z)]=now+1.5
+				Nav.path=nil
+				return "planning"
+			end
+			Falling.quietUntil=now+CONFIG.GravelSettleSec
+			Nav.stepAt,Nav.moveAt=now,now
+			releaseMove()
+			return "digging"
+		end
+		Falling.since=nil
 		if Falling.quietUntil and now<Falling.quietUntil then releaseMove() return "digging" end
 		if step.kind~="down" then
 			local floorCl=clsLive(world,step.x,step.y-1,step.z)
@@ -3294,7 +3321,7 @@ local function statusOnce(text)
 	end
 end
 
-local Miner = { target = nil, phase = "go", blacklist = {}, goal = nil, got = 0 }
+local Miner = { target = nil, phase = "go", blacklist = {}, planFailed={}, goal = nil, got = 0 }
 local Explore = {}
 local HEADINGS = { { 1, 0 }, { 0, 1 }, { -1, 0 }, { 0, -1 } }
 
@@ -3323,6 +3350,7 @@ function Explore.reset()
 	Explore.lastX,Explore.lastY,Explore.lastZ=nil,nil,nil
 	Miner.nearAt=0
 	Miner.nearWorld=nil
+	Miner.planFailed={}
 end
 Explore.reset()
 
@@ -3348,7 +3376,7 @@ function Explore.visit(x,y,z)
 end
 
 function Explore.clearCell(w,x,y,z,now)
-	if Depth.active() and (y~=CONFIG.Netherite.level or not Depth.tunnelRoof(w,x,y,z)) then return false end
+	if Depth.active() and (y~=CONFIG.Netherite.level or not Depth.covered(w,x,y,z)) then return false end
 	for h=0,1 do
 		local cy = y+h
 		if (Nav.blocked[key3(x,cy,z)] or 0)>now then return false end
@@ -3721,7 +3749,7 @@ function Miner.nearDebris(c,now)
 				if not world_isLoaded(c.world,ax,az) then continue end
 				for dy=-r,r do
 					local ay=y+dy
-					if math.abs(dx)+math.abs(dy)+math.abs(dz)>r or ay<MIN_Y or ay>MAX_Y then continue end
+					if math.abs(dx)+math.abs(dy)+math.abs(dz)>r or ay<MIN_Y or ay>math.min(MAX_Y,CONFIG.Netherite.maxLevel) then continue end
 					local id=c.world:getBlock(ax,ay,az)
 					if DebrisSet[id] then
 						found[#found+1]={x=ax,y=ay,z=az,k="debris",id=id}
@@ -3735,7 +3763,7 @@ function Miner.nearDebris(c,now)
 end
 function Miner.oreAllowed(c,o)
 	local read=function(a,b,d) return clsLive(c.world,a,b,d) end
-	return Depth.oreRoof(read,o.x,o.y,o.z)
+	return o.y<=CONFIG.Netherite.maxLevel and Depth.oreRoof(read,o.x,o.y,o.z)
 end
 function Miner.chooseDebris(c,now,nearOnly)
 	local ex,ey,ez=c:eyePos()
@@ -3744,12 +3772,20 @@ function Miner.chooseDebris(c,now,nearOnly)
 	local read=function(a,b,d) return clsLive(c.world,a,b,d) end
 	local function consider(found)
 		for _,o in found do
-			if o.k~="debris" or listed(Miner.blacklist,o,now) or not stillBlock(c,o,DebrisSet) or not Miner.oreAllowed(c,o) then continue end
+			if o.k~="debris" or not stillBlock(c,o,DebrisSet) or not Miner.oreAllowed(c,o) then continue end
+			local key=key3(o.x,o.y,o.z)
 			local reachable=Depth.oreReach(read,x,y,z,o.x,o.y,o.z)
+			local failed=Miner.planFailed[key]
+			if listed(Miner.blacklist,o,now) then
+				-- A failed route does not condemn newly reachable ore when a tunnel opens nearby.
+				if not (failed and reachable) then continue end
+			end
+			if failed and (reachable or failed<=now) then Miner.planFailed[key]=nil Miner.blacklist[key]=nil end
 			if nearOnly and not reachable then continue end
 			if dangerNearLive(c.world,o.x,o.y,o.z) then
 				Miner.hazardAt=now
-				Miner.blacklist[key3(o.x,o.y,o.z)]=now+CONFIG.NetherNearInterval
+				Miner.planFailed[key]=nil
+				Miner.blacklist[key]=now+1
 				continue
 			end
 			local d=(o.x+.5-ex)^2+(o.y+.5-ey)^2+(o.z+.5-ez)^2
@@ -3805,7 +3841,7 @@ local function harvestTick(c, dt, now, kind, tool)
 	end
 	local function beginPickup(t)
 		if kind=="debris" then
-			Scanner.running,Scanner.lastStart=nil,-math.huge
+			Scanner.lastStart=-math.huge
 			Miner.nearAt=0
 			if countItem(CONFIG.Netherite.item)>(Miner.before or math.huge) then
 				dropTarget(nil)
@@ -3847,10 +3883,11 @@ local function harvestTick(c, dt, now, kind, tool)
 		releaseKeys()
 		digReset()
 		Miner.target, Miner.phase = o, "go"
+		if kind=="debris" then Miner.planFailed[key3(o.x,o.y,o.z)]=nil end
 		Miner.before=kind=="debris" and countItem(CONFIG.Netherite.item) or nil
 		Miner.nearest, Miner.lastCloser = math.huge, now
 		if kind=="debris" then
-			Miner.goal=function(x,y,z) return Depth.oreReach(function(a,b,d) return clsLive(c.world,a,b,d) end,x,y,z,o.x,o.y,o.z) end
+			Miner.goal=function(x,y,z,read) return Depth.oreReach(read or function(a,b,d) return clsLive(c.world,a,b,d) end,x,y,z,o.x,o.y,o.z) end
 		else Miner.goal=adjacentGoalTest(o.x,o.y,o.z) end
 		Nav.setGoal({
 			test = Miner.goal, hx = o.x, hy = o.y, hz = o.z, tool = tool, label = kind, walkOnly = kind=="chorus",ore=kind=="debris" and o or nil,
@@ -3884,6 +3921,10 @@ local function harvestTick(c, dt, now, kind, tool)
 			digReset()
 		elseif r == "failed" then
 			statusOnce("нет безопасного пути к цели, беру другую")
+			if kind=="debris" then
+				local key=key3(t.x,t.y,t.z)
+				Miner.planFailed[key]=now+CONFIG.NetherRetry
+			end
 			dropTarget(kind=="debris" and CONFIG.NetherRetry or 120)
 		end
 		return true
@@ -3941,7 +3982,7 @@ local function exploreTick(c, dt, now)
 		if not Explore.next(c,now) then
 			clearPath()
 			releaseKeys()
-			Explore.waitUntil=now+1.5
+			Explore.waitUntil=now+(Depth.active() and .3 or 1.5)
 			statusOnce("Нет безопасного прохода · пауза")
 			return
 		end
@@ -3955,7 +3996,7 @@ local function exploreTick(c, dt, now)
 	local result=Nav.path and navTick(c,dt,now) or "failed"
 	if result=="arrived" or result=="failed" or not Nav.path then
 		if result~="arrived" and step and not (x==step.x and y==step.y and z==step.z) then
-			Nav.blockCell(step.x,step.y,step.z)
+			if not Depth.active() or not Nav.blocked[key3(step.x,step.y,step.z)] then Nav.blockCell(step.x,step.y,step.z) end
 		end
 		releaseKeys()
 		digReset()
@@ -4039,7 +4080,9 @@ function Depth.tick(c,dt,now)
 	end
 	local relocated=Depth.x and ((x-Depth.x)^2+(y-Depth.y)^2+(z-Depth.z)^2>64)
 	if Depth.world~=c.world or relocated then
+		local returning=Depth.enrolled==c.world and Depth.safe(c)
 		Depth.reset()
+		if returning then Depth.enrolled,Depth.returning=c.world,true end
 		Depth.world=c.world
 		Depth.originY=y
 		Depth.originCovered=Depth.covered(c.world,x,y,z)
@@ -4063,7 +4106,7 @@ function Depth.tick(c,dt,now)
 		local cfg=CONFIG.Netherite
 		local idx=math.min(Depth.attempt,#cfg.depthRanges)
 		Depth.goal={depthTransfer=true,label="Y=15",tool="pickaxe",range=cfg.depthRanges[idx],maxNodes=cfg.depthNodes[idx],
-			test=function(a,b,d) return b==cfg.level and Depth.tunnelRoof(c.world,a,b,d) end}
+			test=function(a,b,d,read) return b==cfg.level and (read and Depth.roof(read,a,b,d) or Depth.covered(c.world,a,b,d)) end}
 		Nav.setGoal(Depth.goal)
 		statusOnce(("Y %d → 15 · ищу закрытый проход (%d бл.)"):format(y,cfg.depthRanges[idx]))
 	end
@@ -4096,6 +4139,11 @@ local function netheriteTick(c,dt,now)
 		local owned=pickTierOwned()
 		statusOnce(owned>=CONFIG.Netherite.tier and "Авто-незерит: перенеси кирку из второй руки в хотбар" or "Авто-незерит: нужна алмазная или незеритовая кирка")
 		return
+	end
+	if Depth.goal and Depth.returning and Depth.safe(c) and Miner.chooseDebris(c,now,true) then
+		Depth.goal,Depth.world,Depth.returning=nil,nil,nil
+		Nav.clear()
+		releaseKeys()
 	end
 	if Depth.needsEntry(c) or Depth.goal then
 		if Depth.tick(c,dt,now) then return end
@@ -4449,12 +4497,13 @@ function Retry.tick(c,dt,now)
 		Nav.blockCell(p.x,p.y,p.z)
 		Retry.clear()
 		releaseKeys()
-		dropTarget(30)
+		dropTarget(p.mode=="Netherite" and CONFIG.NetherRetry or 30)
 		Explore.goal=nil
 		setStatus("Участок не отвечает · выбираю другой проход")
 		return true
 	end
-	if (Retry.rounds or 0)>Retry.maxRounds then return reroute() end
+	local maxRounds=p.mode=="Netherite" and Retry.reason=="block" and 2 or Retry.maxRounds
+	if (Retry.rounds or 0)>maxRounds then return reroute() end
 	if not world_isLoaded(c.world,p.x,p.z) then
 		if Retry.rounds>=Retry.maxRounds then return reroute() end
 		Retry.wait(p,now)
@@ -4482,8 +4531,8 @@ function Retry.tick(c,dt,now)
 	local result=digCell(c,dt,p.x,p.y,p.z)
 	if Retry.last and Retry.last~=p then return reroute() end
 	if result=="digging" and Dig.attempt>0 then
-		if Retry.rounds>=Retry.maxRounds then return reroute() end
-		if Retry.reason=="loading" then Retry.wait(p,now) else Retry.wait(p,now,1,"block") end
+		if Retry.rounds>=maxRounds then return reroute() end
+		if Retry.reason=="loading" then Retry.wait(p,now) else Retry.wait(p,now,p.mode=="Netherite" and CONFIG.NetherBlockRetry or 1,"block") end
 	elseif result=="stalled" or result=="unsafe" then return reroute() end
 	return true
 end
@@ -4724,6 +4773,8 @@ function Buried.tick(c,dt,now)
 		if Buried.world then
 			Buried.reset()
 			releaseKeys()
+			Nav.stepAt,Nav.moveAt,Miner.lastCloser=now,now,now
+			Miner.nearAt=0
 			Scanner.lastStart=-math.huge
 			statusOnce("Гравий расчищен · продолжаю добычу")
 		end
@@ -4733,8 +4784,7 @@ function Buried.tick(c,dt,now)
 		Eat.stop()
 		releaseKeys()
 		Retry.clear()
-		dropTarget(nil)
-		Explore.goal=nil
+		digReset()
 		Buried.world=c.world
 		Buried.cell=nil
 	end
@@ -5889,7 +5939,7 @@ function Progress.recover(c,now,reason)
 	end
 	Retry.clear()
 	releaseKeys()
-	dropTarget(30)
+	dropTarget(Depth.active() and CONFIG.NetherRetry or 30)
 	Explore.goal,Explore.waitUntil=nil,0
 	Progress.reset(c,now)
 	setStatus(reason or "Нет прогресса · перестраиваю маршрут")
@@ -5902,7 +5952,7 @@ function Progress.tick(c,now)
 	local dx,dy,dz=c.sim.x-Progress.x,c.sim.y-Progress.y,c.sim.z-Progress.z
 	if dx*dx+dy*dy+dz*dz>=0.25 then Progress.reset(c,now) return end
 	-- A confirmed local block change is progress; a held attack or target match is not.
-	if now-Progress.last>=CONFIG.ProgressTimeout then Progress.recover(c,now) return true end
+	if now-Progress.last>=(Depth.active() and 7 or CONFIG.ProgressTimeout) then Progress.recover(c,now) return true end
 end
 function Progress.pause(c,now)
 	clearPath()
