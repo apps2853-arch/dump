@@ -1,6 +1,6 @@
 --!nocheck
 --[[
-	LUCID • Miner v14 | Luau | исходник diamond_xray_miner_v6.lua
+	LUCID • Miner v15 Premium | Luau | исходник diamond_xray_miner_v6.lua
 	Авто-майн и авто-незерит продолжают тоннель на текущей высоте без разворотов по таймеру.
 	Если нет безопасной клетки, работа приостанавливается. Учитываются только загруженные блоки.
 	Карта X/Z показывает последние точки сессии, счётчик добычи использует прирост инвентаря.
@@ -103,7 +103,7 @@ local CONFIG = {
 		Chorus = Enum.KeyCode.End,
 		Fly = Enum.KeyCode.F10, FlySpeed = Enum.KeyCode.F11, Netherite = Enum.KeyCode.F12,
 	},
-	Gui = { Enabled = true, Position = UDim2.new(0.5,-312,0.5,-212) },
+	Gui = { Enabled = true, Position = UDim2.new(0.028,0,0.15,0) },
 	Debug = false,
 }
 
@@ -4412,10 +4412,16 @@ local function buildGui()
 	g.DisplayOrder=999
 	g.ZIndexBehavior=Enum.ZIndexBehavior.Sibling
 	local rgb=Color3.fromRGB
-	local base,card,sub,edge=rgb(18,16,29),rgb(29,26,44),rgb(52,46,74),rgb(62,55,83)
-	local bright,muted,accent,ice,peach=rgb(249,247,255),rgb(179,171,202),rgb(195,166,255),rgb(130,216,248),rgb(255,172,156)
-	local rose=rgb(255,158,179)
+	local base,card,sub,edge=rgb(29,29,31),rgb(25,25,27),rgb(64,64,67),rgb(113,111,108)
+	local bright,muted,accent,ice,peach=rgb(247,246,244),rgb(180,179,177),rgb(255,215,128),rgb(151,205,234),rgb(255,161,116)
+	local rose,rule=rgb(255,116,111),rgb(69,68,67)
 	local Tween=game:GetService("TweenService")
+	local function animate(obj,seconds,props)
+		local ok=pcall(function() Tween:Create(obj,TweenInfo.new(seconds),props):Play() end)
+		if not ok then
+			for key,value in props do obj[key]=value end
+		end
+	end
 	local medium,bold=Enum.Font.GothamMedium,Enum.Font.GothamBold
 	local function make(class,parent,x,y,w,h,color,rad)
 		local v=Instance.new(class)
@@ -4469,106 +4475,144 @@ local function buildGui()
 		v.Rotation=a
 		return v
 	end
+	-- Все значки строятся из локальных примитивов. Цвета активной вкладки меняются без перерисовки.
 	local function logo(p,x,y)
-		local mark=box(p,x,y,32,32)
-		line(mark,15,16,17,17,45,accent)
-		line(mark,15,16,31,5,0,accent)
-		line(mark,15,16,5,31,0,accent)
-		line(mark,15,16,7,7,45,bright)
-		line(mark,27,4,5,5,45,bright)
+		local m=box(p,x,y,40,32)
+		for i=0,2 do
+			local w=39-9*i
+			local bar=box(m,20-w/2,5+i*8,w,5,accent,1)
+			bar.Rotation=-19
+			gradient(bar,rgb(215,178,116),rgb(255,255,255),0)
+		end
 	end
-	local function sky(p)
-		local scene=box(p,1,1,622,90,rgb(255,255,255),16)
-		gradient(scene,rgb(39,30,62),rgb(110,77,145),8)
-		scene.ClipsDescendants=true
-		for i=1,36 do
-			local size=i%4==0 and 2 or 1
-			local star=box(scene,171+(i*179)%433,5+(i*i*31)%60,size,size,bright,1)
-			star.BackgroundTransparency=.1+(i%6)*.11
+	local function icon(p,x,y,kind,c)
+		local m=box(p,x,y,24,24)
+		local parts={}
+		local function segment(a,b,d,e)
+			local dx,dy=d-a,e-b
+			local v=line(m,(a+d)/2,(b+e)/2,math.sqrt(dx*dx+dy*dy)+1,1.8,math.deg(math.atan2(dy,dx)),c)
+			parts[#parts+1]=v
 		end
-		for _,x in {247,365,530} do
-			line(scene,x,19+x%17,7,1,0,bright)
-			line(scene,x,19+x%17,1,7,0,bright)
+		local function path(t)
+			for i=1,#t-3,2 do segment(t[i],t[i+1],t[i+2],t[i+3]) end
 		end
-		for _,d in {96,76} do
-			box(scene,452-d/2,52-d/2,d,d,peach,d/2).BackgroundTransparency=.91
-		end
-		gradient(box(scene,424,24,56,56,rgb(255,255,255),28),rgb(255,232,207),rgb(255,143,161),90)
-		for _,v in {{335,28,5},{521,39,7}} do
-			line(scene,v[1],v[2],38,1,-24,accent)
-			line(scene,v[1]+17,v[2]-8,v[3],2,-24,bright)
-		end
-		local function ridge(c,peaks)
-			for _,pt in peaks do
-				local n=112
-				local v=box(scene,pt[1]-n/2,pt[2]+n*.2071,n,n,c,3)
-				v.Rotation=45
+		local function oval(rx,ry,lo,hi)
+			local a=math.rad(lo)
+			for i=1,16 do
+				local b=math.rad(lo+(hi-lo)*i/16)
+				segment(12+rx*math.cos(a),12+ry*math.sin(a),12+rx*math.cos(b),12+ry*math.sin(b))
+				a=b
 			end
 		end
-		ridge(rgb(92,65,123),{{215,58},{276,40},{342,60},{388,36},{427,50},{490,39},{563,23},{608,47}})
-		ridge(rgb(57,42,85),{{201,48},{258,61},{318,37},{370,68},{414,53},{470,69},{516,45},{575,63},{625,34}})
-		ridge(base,{{0,64},{51,64},{108,62},{157,60},{206,76},{248,49},{292,66},{343,63},{399,79},{454,84},{506,72},{559,54},{600,48},{651,34}})
-		box(scene,0,82,622,8,base)
-		logo(scene,21,17)
-		label(scene,61,8,104,43,"lucid",32,bright,false,bold)
-		label(scene,63,46,140,17,"M I N E R    /    14",11,accent,false,bold)
+		if kind=="Farm" then
+			path({2,21,16,7,18,5}) path({5,3,11,4,16,7,20,12,22,18})
+		elseif kind=="Protection" then
+			path({12,2,21,5,20,13,17,18,12,22,7,18,4,13,3,5,12,2})
+		elseif kind=="World" then
+			oval(10,10,0,360) oval(4.5,10,0,360) segment(2,12,22,12)
+		elseif kind=="Settings" then
+			for i,x0 in {8,16,9} do
+				local y0=i*7-2
+				segment(2,y0,x0-3,y0) segment(x0+3,y0,22,y0)
+				path({x0-2.5,y0,x0,y0-2.5,x0+2.5,y0,x0,y0+2.5,x0-2.5,y0})
+			end
+		elseif kind=="Power" then
+			oval(9,9, -54,234) segment(12,1,12,11)
+		elseif kind=="Map" then
+			path({2,5,9,2,15,5,22,2,22,19,15,22,9,19,2,22,2,5})
+			segment(9,2,9,19) segment(15,5,15,22)
+		elseif kind=="Cube" then
+			path({2,7,12,2,22,7,22,17,12,22,2,17,2,7,12,12,22,7}) segment(12,12,12,22)
+		end
+		return function(tint)
+			for _,v in parts do v.BackgroundColor3=tint end
+		end
 	end
-	local function window(root,w,h,pos)
-		local frame=box(root,0,0,w,h,base,17)
-		frame.Active=true
-		stroke(frame,edge)
+	local function movable(root,v,w,h,pos,handle,category)
 		local scale=Instance.new("UIScale")
-		scale.Parent=frame
-		local orig=pos
-		local function place(x,y)
+		scale.Parent=v
+		local saved,drag,start,from,moved
+		local function fit(x,y)
 			local s=root.AbsoluteSize
 			if s.X<10 or s.Y<10 then return end
-			local top=(root==g and s.Y>=465) and 48 or 4
-			scale.Scale=math.min(1,(s.X-8)/w,math.max(1,s.Y-top-4)/h)
-			frame.Position=UDim2.fromOffset(math.clamp(x,4,math.max(4,s.X-w*scale.Scale-4)),math.clamp(y,top,math.max(top,s.Y-h*scale.Scale-4)))
+			local wide=s.X>s.Y*1.35
+			local limit=1
+			if category=="main" and wide then limit=math.min(s.X*.455/w,s.Y*.773/h)
+			elseif category=="badge" then limit=math.clamp(s.X/1050,.76,1) end
+			local z=math.min(1,limit,(s.X-10)/w,(s.Y-10)/h)
+			scale.Scale=z
+			local right,bottom=math.max(5,s.X-w*z-5),math.max(5,s.Y-h*z-5)
+			if not x then
+				if saved then
+					x,y=5+saved[1]*(right-5),5+saved[2]*(bottom-5)
+				else
+					x,y=pos.X.Scale*s.X+pos.X.Offset,pos.Y.Scale*s.Y+pos.Y.Offset
+					if category=="main" then y=(s.Y-h*z)*.55 end
+					if category=="badge" and not wide then x=(s.X-w*z)/2 end
+					if category=="map" then x,y=right-6,(s.Y-h*z)/2 end
+				end
+			end
+			v.Position=UDim2.fromOffset(math.round(math.clamp(x,5,right)),math.round(math.clamp(y,5,bottom)))
 		end
-		local function fit()
-			local s=root.AbsoluteSize
-			place(orig.X.Offset+orig.X.Scale*s.X,orig.Y.Offset+orig.Y.Scale*s.Y)
-		end
+		local function reset() saved=nil fit() end
 		track(root:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() Panel.guard("layout",fit) end))
-		task.defer(function() if not destroyed then Panel.guard("layout",function() if root.Parent then fit() end end) end end)
-		local grip=box(frame,0,0,w-55,52)
-		grip.Active=true
-		local drag,start,from
-		track(grip.InputBegan:Connect(function(i)
+		task.defer(function() if not destroyed and root.Parent then Panel.guard("layout",fit) end end)
+		track(handle.InputBegan:Connect(function(i)
 			if i.UserInputType==Enum.UserInputType.MouseButton1 or i.UserInputType==Enum.UserInputType.Touch then
-				drag,start,from=i,i.Position,frame.Position
+				drag,start,from,moved=i,i.Position,v.Position,false
 			end
 		end))
-		track(UserInputService.InputEnded:Connect(function(i) if i==drag then drag=nil end end))
 		track(UserInputService.InputChanged:Connect(function(i)
-			if drag and (i==drag or (drag.UserInputType==Enum.UserInputType.MouseButton1 and i.UserInputType==Enum.UserInputType.MouseMovement)) then
-				local d=i.Position-start
-				place(from.X.Offset+d.X,from.Y.Offset+d.Y)
-				orig=frame.Position
-			end
+			if not drag or not (drag==i or (drag.UserInputType==Enum.UserInputType.MouseButton1 and i.UserInputType==Enum.UserInputType.MouseMovement)) then return end
+			local dx,dy=i.Position.X-start.X,i.Position.Y-start.Y
+			if not moved and dx*dx+dy*dy<36 then return end
+			moved=true
+			fit(from.X.Offset+dx,from.Y.Offset+dy)
+			local s=root.AbsoluteSize
+			saved={math.clamp((v.Position.X.Offset-5)/math.max(1,s.X-w*scale.Scale-10),0,1),
+				math.clamp((v.Position.Y.Offset-5)/math.max(1,s.Y-h*scale.Scale-10),0,1)}
 		end))
-		return frame,fit
+		track(UserInputService.InputEnded:Connect(function(i) if drag==i then drag=nil end end))
+		track(UserInputService.WindowFocusReleased:Connect(function() drag=nil end))
+		return fit,reset,function() return moved end
+	end
+	local function window(root,w,h,pos)
+		local frame=box(root,0,0,w,h,base,22)
+		frame.Active=true
+		gradient(frame,rgb(255,255,255),rgb(165,165,170),72)
+		stroke(frame,edge)
+		local grip=box(frame,0,0,w-56,55)
+		grip.Name="Drag"
+		grip.ZIndex=6
+		grip.Active=true
+		local fit,reset=movable(root,frame,w,h,pos,grip,root==g and "main" or "map")
+		return frame,fit,reset
 	end
 	local function clock(seconds)
 		return ("%02d:%02d:%02d"):format(floor(seconds/3600),floor(seconds/60)%60,floor(seconds)%60)
 	end
-	local main,fitMain=window(g,624,424,CONFIG.Gui.Position)
+	local main,fitMain,resetMain=window(g,520,380,CONFIG.Gui.Position)
 	main.Name="Menu"
 	main.ZIndex=2
-	sky(main)
-	local badge=button(g,0,8,182,44,"",base,bright,function() Panel.toggle() end)
+	local dragged
+	local badge=button(g,0,0,218,40,"",rgb(24,24,25),bright,function()
+		if not dragged() then Panel.toggle() end
+	end)
 	badge.Name="Watermark"
-	badge.AnchorPoint=Vector2.new(.5,0)
-	badge.Position=UDim2.new(.5,0,0,7)
-	stroke(badge,rgb(91,74,122))
-	gradient(badge,rgb(255,255,255),rgb(224,215,255),15)
-	logo(badge,9,6)
-	label(badge,49,3,68,22,"lucid",19,bright,false,bold)
-	local badgeInfo=label(badge,49,23,126,17,"Ожидание",11,accent)
-	local fps=label(badge,107,6,64,18,"FPS",11,muted,false,bold)
-	fps.TextXAlignment=Enum.TextXAlignment.Right
+	badge.ZIndex=8
+	badge.AutoButtonColor=false
+	local cap=badge:FindFirstChildOfClass("UICorner")
+	if cap then cap.CornerRadius=UDim.new(0,20) end
+	stroke(badge,edge)
+	gradient(badge,rgb(255,255,255),rgb(159,159,165),95)
+	logo(badge,10,4)
+	label(badge,56,0,73,40,"LUCID",19,bright,false,bold)
+	box(badge,127,10,1,20,rule)
+	for i=1,3 do box(badge,134+5*i,30-5*i,3,5*i,accent,1) end
+	local fps=label(badge,155,0,56,40,"— FPS",13,bright,true,bold)
+	fps.Name="FPS"
+	local fitBadge,resetBadge,wasDragged=movable(g,badge,218,40,UDim2.new(.60,0,0,8),badge,"badge")
+	dragged=wasDragged
 	local mapRoot=Instance.new("ScreenGui")
 	mapRoot.Name="LUCID_Map"
 	mapRoot.ResetOnSpawn=false
@@ -4576,7 +4620,7 @@ local function buildGui()
 	mapRoot.ZIndexBehavior=Enum.ZIndexBehavior.Sibling
 	mapRoot.Enabled=false
 	Panel.mapGui=mapRoot
-	local map,fitMap=window(mapRoot,366,414,UDim2.new(1,-382,0.5,-207))
+	local map,fitMap,resetMap=window(mapRoot,366,414,UDim2.fromOffset(0,0))
 	map.Name="FarmMap"
 	local mapMode,zoom,oldUsed="Mine",1,0
 	local shownBefore=false
@@ -4586,121 +4630,139 @@ local function buildGui()
 		shownBefore=false
 	end
 	function Panel.toggle()
-		if mapRoot.Enabled and not main.Visible then closeMap() main.Visible=true else
-			main.Visible=not main.Visible
-		end
+		if mapRoot.Enabled then closeMap() return end
+		main.Visible=not main.Visible
 		if main.Visible then fitMain() end
 	end
-	button(main,570,13,38,36,"×",base,bright,function() main.Visible=false shownBefore=false end).TextSize=23
-	local pages,page,counts={},"Farm",{}
-	local titles={Mine="Авто-майн",Netherite="Авто-незерит",Chorus="Хорус",Craft="Авто-крафт",Sell="Auto Sell",Fly="Horizon",Path="Маршрут",Xray="X-Ray",Eat="Auto Eat",AntiDie="Anti Die"}
+	local mini=button(main,464,6,50,46,"",nil,bright,Panel.toggle)
+	mini.Name="Minimize"
+	box(mini,15,22,21,2,bright,1)
+	logo(main,23,15)
+	label(main,77,5,108,52,"LUCID",26,bright,false,bold)
+	box(main,189,12,1,356,rule)
+	local pages,tabs,page={},{},nil
+	local titles={Farm="Добыча",Protection="Защита",World="Мир",Settings="Настройки",Maps="Карты",Unload="Выход",
+		Mine="Авто-майн",Netherite="Авто-незерит",Chorus="Хорус",Craft="Автокрафт",Sell="Автопродажа",Fly="Horizon",Path="Маршрут",Xray="X-Ray",Eat="Автоеда",AntiDie="Anti Die"}
+	local heading=label(main,211,4,246,52,"Добыча",25,bright,false,bold)
 	local function selectPage(name)
+		if page==name then return end
 		page=name
+		heading.Text=titles[name]
 		for k,p in pages do p.Visible=k==page end
+		for k,t in tabs do
+			local on=k==page or (k=="Farm" and page=="Maps")
+			t.bg.BackgroundTransparency=on and 0 or 1
+			t.strip.Visible=on
+			t.tint(on and accent or bright)
+			t.caption.TextColor3=on and rgb(255,239,204) or bright
+		end
+		local p=pages[name]
+		p.Position=UDim2.fromOffset(217,60)
+		animate(p,.14,{Position=UDim2.fromOffset(211,60)})
 	end
-	local overview=box(main,16,88,592,253)
-	pages.Farm=overview
-	local left=box(overview,0,0,291,253,card,14)
-	local right=box(overview,301,0,291,253,card,14)
-	label(left,16,4,130,31,"ДОБЫЧА",11,accent,false,bold)
-	local session=label(left,147,4,127,31,"00:00:00",12,muted,false,bold)
-	session.TextXAlignment=Enum.TextXAlignment.Right
-	label(right,16,4,175,31,"ИНСТРУМЕНТЫ",11,accent,false,bold)
-	local function tile(parent,k,index,detail,hint,tint)
-		local h=42
-		local row=box(parent,12,35+(index-1)*h,267,h)
-		box(row,2,0,263,1,edge).BackgroundTransparency=.5
-		local function flip() setFlag(k,not State[k]) Panel.paint() end
-		local sw=button(row,0,1,267,h-1,"",nil,bright,flip)
-		sw.Name="Toggle_"..k
-		local mark=box(sw,2,h/2-13,26,26,tint,8)
-		mark.BackgroundTransparency=.87
-		local function bar(x,y,w,b,a) return line(mark,x,y,w,b,a,tint) end
-		if k=="Mine" then
-			bar(13,13,12,12,45)
-			bar(13,13,6,6,45).BackgroundColor3=card
-		elseif k=="Netherite" then
-			for i=0,2 do bar(13,8+5*i,13,3,-14) end
-		elseif k=="Chorus" then
-			bar(13,13,3,16,0) bar(9,12,8,3,0) bar(6,10,3,6,0)
-			bar(17,15,8,3,0) bar(20,13,3,6,0)
-		elseif k=="Sell" then
-			for i=0,2 do bar(8+5*i,17-2*i,3,5+4*i,0) end
-		elseif k=="AntiDie" then
-			bar(13,13,16,5,0) bar(13,13,5,16,0)
-		elseif k=="Xray" then
-			local ring=box(mark,6,6,14,14,nil,7)
-			stroke(ring,tint) bar(13,13,5,5,0)
-		elseif k=="Path" then
-			bar(8,17,6,6,0) bar(18,9,6,6,0) bar(13,13,12,2,-40)
-		elseif k=="Craft" then
-			bar(12,14,16,3,-45) bar(16,10,12,4,45)
-		elseif k=="Fly" then
-			bar(10,12,13,3,-52) bar(16,12,13,3,52) bar(13,16,4,4,45)
-		else
-			bar(13,15,13,12,0) bar(15,6,7,3,-35)
-		end
-		local big=parent==left or k=="Craft"
-		local name=label(sw,37,big and h/2-20 or 0,k=="Fly" and 74 or (parent==left and 117 or 135),big and 23 or h-1,titles[k],14,bright,false,bold)
-		local trackBar=box(sw,224,h/2-11,41,22,sub,11)
-		local dot=box(trackBar,3,3,16,16,muted,8)
-		buttons[k]={sw=sw,track=trackBar,dot=dot,tint=tint,label=name}
-		if big then
-			local caption=label(sw,37,h/2+1,(k=="Mine" or k=="Netherite") and 114 or 181,17,detail,11,muted)
-			if k=="Craft" then Craft.label=caption end
-			if k=="Mine" or k=="Netherite" then
-				counts[k]=caption
-				button(row,155,h/2-16,61,32,"Карта",sub,bright,function() selectPage(k) end).TextSize=12
-			end
-		end
-		if k=="Fly" then
-			Flight.button=button(row,111,5,106,32,"",sub,accent,Flight.cycle)
-			Flight.button.TextSize=12
-			Flight.showAction()
-		elseif hint then
-			local keyHint=label(sw,169,0,44,h-1,hint,11,muted,false,bold)
-			keyHint.TextXAlignment=Enum.TextXAlignment.Right
-		end
+	for _,name in {"Farm","Protection","World","Settings","Maps","Unload"} do
+		local p=box(main,211,60,288,254)
+		p.Name="Page_"..name
+		p.Visible=false
+		pages[name]=p
 	end
-	tile(left,"Mine",1,"Алмазы",nil,ice)
-	tile(left,"Netherite",2,"Обломки",nil,peach)
-	tile(left,"Chorus",3,"Фарм в Энде","End",accent)
-	tile(left,"Sell",4,"От 4 новых обломков","F8",rgb(121,225,187))
-	tile(left,"AntiDie",5,"Лава · еда · тотем",nil,rose)
-	tile(right,"Xray",1,nil,"F6",ice)
-	tile(right,"Path",2,nil,nil,accent)
-	tile(right,"Craft",3,"Железная кирка","Home",rgb(238,205,151))
-	tile(right,"Fly",4,nil,nil,accent)
-	tile(right,"Eat",5,nil,"10/20",peach)
-	local unload=box(main,16,88,592,253,card,14)
-	pages.Unload=unload
-	label(unload,20,36,552,39,"Завершить сессию?",23,bright,true,bold)
-	label(unload,20,78,552,39,"Режимы остановятся, карта и статистика сессии будут удалены.",13,muted,true)
-	button(main,522,354,86,54,"Unload",sub,muted,function() selectPage("Unload") end)
-	button(unload,132,147,155,44,"Назад",sub,bright,function() selectPage("Farm") end)
-	button(unload,305,147,155,44,"Unload",rose,base,function() destroy() end)
-	button(main,426,354,88,54,"Стоп  F9",rgb(61,33,54),rose,stopAll)
-	local info=box(main,18,352,400,58)
-	box(info,1,11,7,7,accent,4)
-	box(info,1,39,7,7,ice,4)
-	statusLabel=label(info,16,0,380,28,"Ожидание",12,bright)
-	local saleLabel=label(info,16,28,380,28,"Готов",12,muted)
+	for i,k in {"Farm","Protection","World","Settings","Unload"} do
+		local y=i==5 and 322 or 67+(i-1)*52
+		local bg=button(main,10,y,170,46,"",rgb(67,57,40),bright,function() selectPage(k) end)
+		bg.Name="Tab_"..k
+		bg.AutoButtonColor=false
+		local strip=box(bg,1,5,3,36,accent,2)
+		local tint=icon(bg,16,11,k=="Unload" and "Power" or k,bright)
+		local caption=label(bg,52,0,117,46,titles[k],17,bright,false,i==5 and bold or medium)
+		tabs[k]={bg=bg,caption=caption,strip=strip,tint=tint}
+	end
+	box(main,16,318,157,1,rule)
+	local session=label(main,25,269,145,20,"00:00:00",12,muted)
+	local status=button(main,17,287,156,29,"",nil,bright,function() selectPage("Settings") end)
+	statusLabel=label(status,8,0,147,26,"Ожидание",12,accent)
+	local function toggle(p,k,y,h,detail)
+		local row=button(p,0,y,288,h,"",nil,bright,function() setFlag(k,not State[k]) Panel.paint() end)
+		row.Name="Toggle_"..k
+		row.AutoButtonColor=false
+		local name=label(row,2,0,215,detail and 34 or h,titles[k],17,bright)
+		local desc
+		if detail then desc=label(row,2,30,219,h-33,detail,12,muted) end
+		local bar=box(row,232,(h-27)/2,54,27,sub,14)
+		local dot=box(bar,3,3,21,21,rgb(212,212,214),11)
+		box(row,0,h-1,288,1,rule)
+		buttons[k]={sw=row,track=bar,dot=dot,label=name}
+		return desc
+	end
 	function Panel.paint()
 		for k,obj in buttons do
 			local on=State[k]==true
 			if obj.last==on then continue end
-			local values={Position=UDim2.fromOffset(on and 22 or 3,3),BackgroundColor3=on and base or muted}
-			Tween:Create(obj.dot,TweenInfo.new(.16),values):Play()
-			Tween:Create(obj.track,TweenInfo.new(.16),{BackgroundColor3=on and obj.tint or sub}):Play()
+			local thumb={Position=UDim2.fromOffset(on and 30 or 3,3),BackgroundColor3=on and bright or rgb(205,205,208)}
+			local fill=on and rgb(206,171,101) or sub
+			if obj.last==nil then
+				obj.dot.Position=thumb.Position
+				obj.dot.BackgroundColor3=thumb.BackgroundColor3
+				obj.track.BackgroundColor3=fill
+			else
+				animate(obj.dot,.15,thumb)
+				animate(obj.track,.15,{BackgroundColor3=fill})
+			end
 			obj.last=on
 		end
+		Panel.dirty=false
 	end
+	local farm=pages.Farm
+	local meter=button(farm,0,4,288,40,"",card,bright,function() selectPage("Maps") end)
+	meter.Name="Progress"
+	stroke(meter,rule)
+	icon(meter,11,8,"Cube",accent)
+	local resource=label(meter,44,0,130,40,"Обломки",17,bright)
+	local amount=label(meter,174,0,100,40,"0 / 4",17,accent,false,bold)
+	amount.Name="Amount"
+	amount.TextXAlignment=Enum.TextXAlignment.Right
+	local bars={}
+	for i=1,4 do bars[i]=box(farm,6+(i-1)*71,54,63,6,sub,3) end
+	box(farm,0,75,288,1,rule)
+	for i,k in {"Mine","Netherite","Chorus","Sell"} do toggle(farm,k,76+44*(i-1),44) end
+	toggle(pages.Protection,"AntiDie",0,61,"Лава, еда и запасной тотем")
+	toggle(pages.Protection,"Eat",62,61,"При голоде 10/20 и ниже")
+	local vitals=label(pages.Protection,2,139,284,32,"",15,accent)
+	local hand=label(pages.Protection,2,175,284,32,"",15,muted)
+	toggle(pages.World,"Xray",0,49)
+	toggle(pages.World,"Path",49,49)
+	toggle(pages.World,"Fly",98,49)
+	Flight.button=button(pages.World,0,162,288,45,Flight.actionText or "Скорость ×1",sub,accent,Flight.cycle)
+	Flight.button.Name="FlightSpeed"
+	Craft.label=toggle(pages.Settings,"Craft",0,60,"Железная кирка")
+	local detail=label(pages.Settings,2,70,284,64,"",13,bright)
+	detail.TextWrapped=true
+	local saleLabel=label(pages.Settings,2,136,284,61,"",13,accent)
+	saleLabel.TextWrapped=true
+	local reset=button(pages.Settings,0,205,288,42,"Сбросить положение окон",sub,bright,function()
+		resetMain() resetMap() resetBadge()
+	end)
+	reset.Name="ResetLayout"
+	local leave=pages.Unload
+	label(leave,0,22,288,35,"Выгрузить LUCID?",19,bright,true,bold)
+	local note=label(leave,0,60,288,50,"Фарм остановится. Карта и статистика этой сессии будут удалены.",14,muted,true)
+	note.TextWrapped=true
+	button(leave,0,135,138,46,"Назад",sub,bright,function() selectPage("Farm") end).Name="CancelUnload"
+	button(leave,149,135,139,46,"Выгрузить",rgb(68,37,37),rose,function() destroy() end).Name="ConfirmUnload"
+	local maps=button(main,211,321,135,48,"",nil,bright,function() selectPage(page=="Maps" and "Farm" or "Maps") end)
+	maps.Name="Maps"
+	icon(maps,3,12,"Map",bright)
+	local mapCaption=label(maps,37,0,95,48,"Карта",17,bright)
+	local stop=button(main,389,326,110,38,"",rgb(38,32,31),rose,stopAll)
+	stop.Name="Stop"
+	stroke(stop,rgb(145,119,84))
+	stroke(box(stop,17,12,14,14,nil,3),rose)
+	label(stop,40,0,65,38,"Стоп",17,rose,false,bold)
 
 	-- Карта в плоскости X/Z. История и маршрут не зависят от переключателя Path.
-	logo(map,14,12)
+	logo(map,10,12)
 	local mapName=label(map,55,8,250,38,"",16,bright,false,bold)
 	button(map,315,10,38,34,"×",card,muted,closeMap).TextSize=22
-	local canvas=box(map,14,55,338,214,rgb(23,20,36),12)
+	local canvas=box(map,14,55,338,214,rgb(15,15,16),12)
 	canvas.ClipsDescendants=true
 	for i=-5,5 do box(canvas,169+i*30,0,1,214,sub) end
 	for i=-3,3 do box(canvas,0,107+i*30,338,1,sub) end
@@ -4721,7 +4783,7 @@ local function buildGui()
 		label(stat,0,4,110,19,str,11,muted,true)
 		values[i]=label(stat,0,22,110,29,"",16,i==1 and ice or bright,true,bold)
 	end
-	button(map,14,373,338,30,"Закрыть карту",sub,bright,closeMap)
+	button(map,14,373,338,30,"Закрыть карту",sub,bright,closeMap).Name="CloseMap"
 	local pool,occupied={},{}
 	local function paintMap()
 		local r=Farm.rows[mapMode]
@@ -4786,15 +4848,13 @@ local function buildGui()
 		for i=n+1,oldUsed do pool[i].Visible=false end
 		oldUsed=n
 	end
-	local settingsStats={}
-	for _,k in {"Mine","Netherite"} do
-		local p=box(main,28,105,568,218)
-		pages[k]=p
-		button(p,0,0,86,32,"‹ Назад",sub,muted,function() selectPage("Farm") end)
-		local summary=box(p,0,42,568,65,card,4)
-		label(summary,14,5,540,23,k=="Mine" and "Алмазы за сессию" or "Древние обломки за сессию",12,muted)
-		settingsStats[k]=label(summary,14,27,540,32,"",21,k=="Mine" and ice or peach,false,bold)
-		local open=button(p,0,117,275,45,"Открыть карту",accent,base,function()
+	local stats={}
+	for i,k in {"Mine","Netherite"} do
+		local y=(i-1)*126
+		local summary=box(pages.Maps,0,y,288,115,card,11)
+		label(summary,12,4,255,25,k=="Mine" and "Алмазы" or "Древние обломки",16,bright,false,bold)
+		stats[k]=label(summary,12,29,265,24,"",13,accent)
+		local open=button(summary,9,61,97,43,"Карта",accent,base,function()
 			if not mapRoot.Parent then return setStatus("Не удалось открыть окно карты") end
 			mapMode=k
 			shownBefore=g.AbsoluteSize.X<990
@@ -4803,7 +4863,8 @@ local function buildGui()
 			fitMap()
 			paintMap()
 		end)
-		button(p,287,117,281,45,"Сменить направление",sub,bright,function()
+		open.Name="Open_"..k
+		local turn=button(summary,113,61,166,43,"Сменить направление",sub,bright,function()
 			if not State[k] or not ctl then return setStatus("Сначала включи этот режим добычи") end
 			local id=Explore.heading or ((floor(ctl.yaw/90+0.5)+1)%4+1)
 			Explore.heading=id%4+1
@@ -4813,8 +4874,53 @@ local function buildGui()
 			releaseKeys() Retry.clear() dropTarget(10) Explore.goal=nil Progress.reset(ctl,os.clock())
 			setStatus("Новое направление  ·  "..({"+X","+Z","−X","−Z"})[Explore.heading])
 		end)
+		turn.Name="Turn_"..k
+	end
+	local function telemetry()
+		local have=Loot.previous and Loot.available(CONFIG.Netherite.item,Loot.previous) or 0
+		local goal=CONFIG.SellNetheriteMinimum
+		local r=Farm.active
+		local showOre=r==Farm.rows.Mine or (not r and State.Mine and not (State.Netherite and inNether()))
+		local showFruit=State.Chorus and inEnd()
+		local showBar=not showOre and not showFruit
+		if showFruit then
+			resource.Text="Хорус"
+			amount.Text=tostring(countItem("chorus_fruit"))
+		elseif showOre then
+			resource.Text="Алмазы"
+			amount.Text=tostring(Farm.rows.Mine.amount)
+		else
+			resource.Text="Обломки"
+			amount.Text=("%d / %d"):format(have,goal)
+		end
+		for i,bar in bars do
+			bar.Visible=showBar
+			bar.BackgroundColor3=have>=i*goal/4 and accent or sub
+		end
+		mapCaption.Text=page=="Maps" and "Назад" or "Карта"
+		session.Text=clock(r and r.elapsed or (Farm.rows.Mine.elapsed+Farm.rows.Netherite.elapsed))
+		local left=math.max(0,math.ceil((Seller.nextAttempt or 0)-os.clock()))
+		local sale=Seller.note or "Готов"
+		if Seller.phase=="idle" and left==0 and State.Netherite and inNether() and have<goal then
+			sale=("Накопление обломков %d/%d"):format(have,goal)
+		end
+		saleLabel.Text=not State.Sell and "Автопродажа выключена" or "Продажа · "..sale..(Seller.phase=="idle" and left>0 and (" · "..left.." с") or "")
+		if page=="Maps" then
+			for k,stat in stats do
+				local row=Farm.rows[k]
+				stat.Text=("%d шт.   ·   %d блоков   ·   %s"):format(row.amount,row.dug,clock(row.elapsed))
+			end
+		elseif page=="Protection" then
+			local hp=LP:GetAttribute("MC_Health")
+			local food=OwnData and type(OwnData.get)=="function" and OwnData.get("MC_Food")
+			vitals.Text=("HP  %s      Сытость  %s"):format(type(hp)=="number" and string.format("%g",hp) or "—",type(food)=="number" and (food.."/20") or "—")
+			local slot=InventoryClient.slots and InventoryClient.slots[CONFIG.Rescue.offhand]
+			local has=type(slot)=="table" and normId(slot.id)==CONFIG.Rescue.totem and (slot.count or 0)>0
+			hand.Text=InventoryClient.ready and ("Тотем в левой руке  ·  "..(has and "Да" or "Нет")) or "Загрузка инвентаря"
+		end
 	end
 	selectPage("Farm")
+	Panel.paint()
 	local elapsed,frames=0,0
 	track(RunService.Heartbeat:Connect(function(dt)
 		if destroyed or not statusLabel or not Panel.paint then return end
@@ -4823,35 +4929,23 @@ local function buildGui()
 		if elapsed<0.25 then return end
 		local frameRate=math.round(frames/elapsed)
 		elapsed,frames=0,0
-		Panel.guard("status",function() statusLabel.Text=Panel.lastStatus or "Ожидание" end)
-		Panel.guard("controls",function()
-			Panel.paint()
+		Panel.guard("status",function()
+			fps.Text=frameRate.." FPS"
+			badge.Visible=not mapRoot.Enabled and not menuIsOpen() and not (ui and ui.screen)
+			local statusText=Panel.lastStatus or "Ожидание"
+			local code,flag=statusText:match("^(%a+): (.+)$")
+			if code and titles[code] then statusText=titles[code].." · "..flag end
+			statusLabel.Text=statusText
+			detail.Text=statusText
 			if Craft.label then Craft.label.Text=Craft.note~="" and Craft.note or "Железная кирка" end
 			if Flight.button then Flight.button.Text=Flight.actionText or "Скорость ×1" end
 		end)
-		Panel.guard("telemetry",function()
-		fps.Text=frameRate.." FPS"
-		counts.Mine.Text=("F7   ·   %d алм."):format(Farm.rows.Mine.amount)
-		counts.Netherite.Text=("F12   ·   %d облом."):format(Farm.rows.Netherite.amount)
-		local r=Farm.active
-		session.Text=clock(r and r.elapsed or (Farm.rows.Mine.elapsed+Farm.rows.Netherite.elapsed))
-		badge.Visible=not main.Visible and not mapRoot.Enabled and not menuIsOpen() and not (ui and ui.screen)
-		badgeInfo.Text=Seller.phase~="idle" and "Продажа" or (Retry.waiting and "Загрузка" or (r and ((r==Farm.rows.Mine and "Алмазы   " or "Обломки   ")..r.amount) or "Ожидание"))
-		local left=math.max(0,math.ceil((Seller.nextAttempt or 0)-os.clock()))
-		local note=Seller.note
-		if Seller.phase=="idle" and left==0 and State.Netherite and inNether() and Loot.previous then
-			local have=Loot.available(CONFIG.Netherite.item,Loot.previous)
-			if have<CONFIG.SellNetheriteMinimum then note=("Накопление обломков %d/%d"):format(have,CONFIG.SellNetheriteMinimum) end
-		end
-		saleLabel.Text=not State.Sell and "Auto Sell выключен" or "Sell   ·   "..note..(Seller.phase=="idle" and left>0 and (" · "..left.." с") or "")
-		if main.Visible and settingsStats[page] then
-			local row=Farm.rows[page]
-			settingsStats[page].Text=("%d    /    %s"):format(row.amount,clock(row.elapsed))
-		end
-		end)
-		Panel.guard("map",function() if mapRoot.Enabled then paintMap() end end)
+		if Panel.dirty then Panel.guard("controls",Panel.paint) end
+		if main.Visible then Panel.guard("telemetry",telemetry) end
+		if mapRoot.Enabled then Panel.guard("map",paintMap) end
 	end))
 	if not attachGui(mapRoot) then warn("[LUCID] карта не подключена") end
+	Panel.fit=function() fitMain() fitBadge() end
 	return g
 end
 
@@ -4942,13 +5036,14 @@ if CONFIG.Gui.Enabled then
 		warn("[LUCID] PlayerGui недоступен: горячие клавиши остаются активны",built and "" or tostring(result))
 		if Panel.buildRoot then pcall(function() Panel.buildRoot:Destroy() end) end
 		if Panel.mapGui then pcall(function() Panel.mapGui:Destroy() end) Panel.mapGui=nil end
-		Panel.paint,Panel.toggle=nil,nil
+		Panel.paint,Panel.toggle,Panel.fit=nil,nil,nil
 		gui=nil
 		statusLabel=nil
 		Craft.label,Flight.button=nil,nil
 		table.clear(buttons)
 	end
 	Panel.buildRoot=nil
+	if gui and Panel.fit then Panel.guard("layout",Panel.fit) end
 end
 
 refreshUi()
