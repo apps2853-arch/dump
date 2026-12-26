@@ -1,6 +1,6 @@
 --!nocheck
 --[[
-	LUCID • Miner v7 | Luau | исходник diamond_xray_miner_v6.lua
+	LUCID • Miner v9 | Luau | исходник diamond_xray_miner_v6.lua
 	Авто-майн и авто-незерит продолжают тоннель на текущей высоте без разворотов по таймеру.
 	Если нет безопасной клетки, работа приостанавливается. Учитываются только загруженные блоки.
 	Карта X/Z показывает последние точки сессии, счётчик добычи использует прирост инвентаря.
@@ -35,7 +35,7 @@ local CONFIG = {
 	ChorusNames = { "chorus_plant", "chorus_flower" }, -- chorus_plant есть в TextureIds.lua, chorus_flower резолвится в рантайме
 
 	-- Продажа: предмет и сколько штук набрать перед /sell
-	SellRules = { { item = "diamond", at = 16 }, { item = "chorus_fruit", at = 96 }, { item = "ancient_debris", at = 4 } },
+	
 	SellCommand = "/sell", -- SmpClient.lua: слэш-команды уходят в SmpRemotes.Chat
 	SellMenuTimeout = 8,
 	SellStepTimeout = 3,
@@ -91,7 +91,7 @@ local CONFIG = {
 		Chorus = Enum.KeyCode.End,
 		Fly = Enum.KeyCode.F10, FlySpeed = Enum.KeyCode.F11, Netherite = Enum.KeyCode.F12,
 	},
-	Gui = { Enabled = true, Position = UDim2.new(0, 16, 0.5, -207) },
+	Gui = { Enabled = true, Position = UDim2.new(0,16,0.5,-183) },
 	Debug = false,
 }
 
@@ -155,6 +155,9 @@ local Config, e5 = req(Shared, "Runtime", "Config")
 local Entities = req(Client, "Entities")
 local Dims = req(Shared, "Runtime", "Dims")
 local Recipes = req(Shared, "Crafting", "Recipes")
+local FoodRules = req(Shared,"Vitals","Rules")
+local OwnData = req(Shared,"Runtime","OwnData")
+local StackRules = req(Shared,"Survival","ItemStack")
 local BlockRaycast = req(Shared, "Runtime", "BlockRaycast")
 local BlockRules = req(Shared, "Runtime", "BlockRules")
 
@@ -341,7 +344,7 @@ end
 ---------------------------------------------------------------------------
 -- Состояние, ввод, интерфейс
 ---------------------------------------------------------------------------
-local State = { Xray = false, Mine = false, Sell = false, Craft = false, Chorus = false, Netherite = false, Fly = false, Path = CONFIG.ShowPath }
+local State = { Xray = false, Mine = false, Sell = true, Eat = false, Craft = false, Chorus = false, Netherite = false, Fly = false, Path = CONFIG.ShowPath }
 local connections = {}
 local destroyed = false
 local gui, statusLabel, buttons = nil, nil, {}
@@ -395,6 +398,7 @@ end
 
 track(UserInputService.WindowFocusReleased:Connect(function()
 	Panel.focused=false
+	if State.Eat then key("key.use",false) end
 	if State.Mine or State.Netherite or State.Chorus or State.Craft then releaseKeys() end
 end))
 track(UserInputService.WindowFocused:Connect(function() Panel.focused=true end))
@@ -1414,9 +1418,13 @@ function Farm.update(c,mode,now,dt)
 	local x,y,z=curCell(c)
 	Farm.push(r,x,y,z,false)
 	for k,p in Farm.pending do
-		if p.world~=c.world or p.row~=r or now-p.at>2 then
+		if p.world~=c.world or p.row~=r or now-p.at>12 then
 			Farm.pending[k]=nil
-		elseif isPassable(clsLive(p.world,p.x,p.y,p.z)) then
+		elseif not isPassable(clsLive(p.world,p.x,p.y,p.z)) then
+			p.emptyAt=nil
+		elseif not p.emptyAt then
+			p.emptyAt=r.elapsed
+		elseif r.elapsed-p.emptyAt>=0.19 then
 			Farm.push(r,p.x,p.y,p.z,true)
 			Farm.pending[k]=nil
 		end
@@ -1432,7 +1440,27 @@ local ALT = { { 0, 0, 0 }, { 0.28, 0, 0 }, { -0.28, 0, 0 }, { 0, 0, 0.28 }, { 0,
 local Dig = { key = nil, since = 0, lastActive = 0, alt = 1, mismatchSince = nil, altRot = 0, stalls = 0, override = nil, tool = "pickaxe" }
 
 local function digReset()
+	Dig.attempt=0
 	Dig.key, Dig.override, Dig.mismatchSince, Dig.altRot, Dig.stalls = nil, nil, nil, 0, 0
+end
+
+-- SmpClient.attach: Event("chat", text, sender). Таймеры заданы локально.
+local Retry={delay=7.5}
+function Retry.clear()
+	Retry.last,Retry.waiting,Retry.untilAt,Retry.countdown=nil,nil,nil,nil
+end
+function Retry.message(kind,msg,sender,now)
+	if destroyed or kind~="chat" or type(msg)~="string" or (type(sender)=="number" and sender>0) then return end
+	local text=msg:gsub("§.",""):lower():match("^%s*(.-)%s*$")
+	if not (text:match("^loading this area%f[%A]") or text:match("^loading this arena%f[%A]")) then return end
+	local p=Retry.last
+	if not p or now-p.at>2.5 or not ctl or ctl.world~=p.world or not State[p.mode] or State.Fly then return end
+	if Retry.waiting and Retry.countdown~=0 then return end
+	Retry.waiting=p
+	Retry.untilAt=now+Retry.delay
+	Retry.countdown=nil
+	releaseKeys()
+	digReset()
 end
 
 -- Ломает клетку (bx,by,bz). Возвращает "digging" | "done" | "unsafe" | "stalled".
@@ -1467,6 +1495,7 @@ local function digCell(c, dt, bx, by, bz)
 	end
 	local k = key3(tx, ty, tz)
 	if Dig.key ~= k then
+		Dig.attempt=0
 		Dig.key, Dig.since, Dig.lastActive, Dig.alt = k, now, now, 1
 		Dig.mismatchSince, Dig.altRot, Dig.stalls = nil, 0, 0
 	end
@@ -1530,30 +1559,39 @@ local function digCell(c, dt, bx, by, bz)
 		Dig.mismatchSince = nil
 		Dig.altRot = 0
 	end
-	if match then Farm.watch(world,tx,ty,tz,now) end
+	if match then
+		Farm.watch(world,tx,ty,tz,now)
+		if Farm.active and Dig.tool=="pickaxe" then
+			local p=Retry.last
+			local mode=Farm.active==Farm.rows.Mine and "Mine" or "Netherite"
+			if not p or p.world~=world or p.x~=tx or p.y~=ty or p.z~=tz or p.mode~=mode then
+				p={world=world,x=tx,y=ty,z=tz,id=world:getBlock(tx,ty,tz),mode=mode}
+				Retry.last=p
+			end
+			p.at=now
+		end
+	end
 	setAttack(match == true)
 
 	local sv = inter and rawget(inter, "survival")
 	local dp = sv and rawget(sv, "destroyPos")
 	local active = sv ~= nil and rawget(sv, "isDestroying") == true and type(dp) == "table" and dp[1] == tx and dp[2] == ty and dp[3] == tz
-	if now-Dig.since>CONFIG.StepTimeout then setAttack(false) return "stalled" end
 	if active then
-		Dig.lastActive = now
-		Nav.moveAt = now
+		Dig.lastActive=now
+		Nav.moveAt=now
 	end
-	if now - Dig.lastActive > CONFIG.DigStallSec then
-		Dig.stalls += 1
-		Dig.lastActive = now
-		if Dig.stalls == 1 then
-			key("key.attack", false) -- свежее нажатие со следующего кадра
-		elseif Dig.stalls == 2 then
-			Dig.alt = Dig.alt % #ALT + 1
-		else
-			Nav.blockCell(tx, ty, tz)
-			Nav.blockCell(bx, by, bz)
-			setAttack(false)
+	if Farm.active and match then Nav.stepAt=now end
+	if now-Dig.since>CONFIG.StepTimeout or now-Dig.lastActive>CONFIG.DigStallSec then
+		setAttack(false)
+		if isPassable(clsLive(world,tx,ty,tz)) then return "digging" end
+		Dig.attempt+=1
+		if Dig.attempt>3 then
+			Nav.blockCell(tx,ty,tz)
 			return "stalled"
 		end
+		Dig.since,Dig.lastActive,Nav.stepAt,Nav.moveAt=now,now,now,now
+		Dig.alt=Dig.alt%#ALT+1
+		setStatus("Блок остался  ·  повтор "..Dig.attempt.."/3")
 	end
 	return "digging"
 end
@@ -1759,13 +1797,85 @@ local function navTick(c, dt, now)
 end
 
 ---------------------------------------------------------------------------
--- Продажа (меню /sell: DonutMenu.lua). Предмет задаётся правилом CONFIG.SellRules
+-- Продажа (меню /sell: DonutMenu.lua). Защищённый остаток и добыча текущей сессии
 ---------------------------------------------------------------------------
 local Remotes = MC:FindFirstChild("SmpRemotes")
 local ChatRemote = Remotes and Remotes:FindFirstChild("Chat")
 local EventRemote = Remotes and Remotes:FindFirstChild("Event")
 
 local Seller = { phase = "idle", item = "diamond", startedAt = 0, sentAt = 0, before = 0, cooldownUntil = {}, dumped = false }
+
+-- Original stock and earned surplus are tracked by normalized item ID.
+local Loot={previous=nil,credit={},reserve={},paused=false,nextSell=0}
+function Loot.snapshot()
+	local t={}
+	forEachStack(function(_,id,s) if id then t[id]=(t[id] or 0)+s.count end end,5,45)
+	return t
+end
+function Loot.begin()
+	if not InventoryClient.ready or InventoryClient.carried or menuIsOpen() then return false end
+	Loot.previous=Loot.snapshot()
+	Loot.reserve=table.clone(Loot.previous)
+	Loot.credit={}
+	Loot.nextSell=os.clock()+10
+	return true
+end
+function Loot.observe(earning)
+	if Loot.paused or Seller and Seller.phase~="idle" or not Loot.previous or not InventoryClient.ready or InventoryClient.carried or menuIsOpen() or (ui and ui.container) then return end
+	local current=Loot.snapshot()
+	for id,old in Loot.previous do
+		local delta=(current[id] or 0)-old
+		if delta<0 then Loot.credit[id]=math.max(0,(Loot.credit[id] or 0)+delta) end
+	end
+	for id,n in current do
+		local delta=n-(Loot.previous[id] or 0)
+		if delta>0 then
+			if earning then Loot.credit[id]=(Loot.credit[id] or 0)+delta
+			else Loot.reserve[id]=math.max(Loot.reserve[id] or 0,n-(Loot.credit[id] or 0)) end
+		end
+	end
+	Loot.previous=current
+end
+function Loot.allow(stack,id)
+	if not id or not FoodRules or not StackRules or type(FoodRules.food)~="function" or type(StackRules.maxStackSize)~="function" then return false end
+	if id:find("pickaxe$") or id:find("_axe$") or id:find("_shovel$") or id:find("_hoe$") or id:find("_sword$") or id:find("_helmet$") or id:find("_chestplate$") or id:find("_leggings$") or id:find("_boots$") or id=="shield" or id=="totem_of_undying" or id=="firework_rocket" or id:find("bucket") or id:find("potion") or stack.components and (type(stack.components)~="table" or next(stack.components)) then return false end
+	local ok,food=pcall(FoodRules.food,stack)
+	if not ok or food and not (id=="chorus_fruit" and State.Chorus) then return false end
+	local good,size=pcall(StackRules.maxStackSize,stack)
+	return good and type(size)=="number" and size>1
+end
+function Loot.available(id,counts)
+	return math.max(0,math.min(Loot.credit[id] or 0,(counts[id] or 0)-(Loot.reserve[id] or 0)))
+end
+-- Whole stacks are transferred by the game's sell menu. Separate a mixed
+-- stack using normal inventory PICKUP clicks, before opening the sell menu.
+function Loot.split(slot,id,amount)
+	local inv=InventoryClient
+	local stack=inv.slots[slot]
+	if not stack or normId(stack.id)~=id or inv.carried or not Loot.allow(stack,id) or amount<1 or amount>=stack.count or stack.count>64 then return false end
+	local dest
+	for i=9,44 do if not inv.slots[i] then dest=i break end end
+	if not dest then return false end
+	local total=stack.count
+	Loot.paused=true
+	local function n(s) return s and normId(s.id)==id and s.count or 0 end
+	local ok,result=pcall(function()
+		inv:click(slot,0,0)
+		if n(inv.carried)~=total or inv.slots[slot] then return false end
+		local small=math.min(amount,total-amount)
+		local target=amount<=total-amount and dest or slot
+		local other=target==dest and slot or dest
+		for i=1,small do
+			inv:click(target,1,0)
+			if n(inv.slots[target])~=i or n(inv.carried)~=total-i then return false end
+		end
+		inv:click(other,0,0)
+		return not inv.carried and n(inv.slots[dest])==amount and n(inv.slots[slot])==total-amount
+	end)
+	-- If interrupted, leave the cursor in the normal inventory for manual recovery.
+	Loot.paused=false
+	return ok and result==true
+end
 
 local function rowIsItem(row)
 	local s = type(row) == "table" and row[2]
@@ -1776,7 +1886,10 @@ local function rowIsItem(row)
 end
 
 local function sellFinish(msg, failed)
+	if failed and Seller.token and EventRemote then pcall(function() EventRemote:FireServer("donutExit",Seller.token) end) end
 	Seller.phase = "idle"
+	Loot.nextSell=os.clock()+5
+	if not failed then Loot.observe(false) end
 	if failed then
 		Seller.cooldownUntil[Seller.item] = os.clock() + CONFIG.SellFailCooldown
 	end
@@ -1799,11 +1912,12 @@ local function dumpPacket(packet)
 end
 
 local function handleMenu(packet)
-	if packet.token==nil then return end
+	if packet.token==nil or not State.Sell then return end
 	dumpPacket(packet)
 	local token = packet.token
 	local items = {}
-	local invSlot, boxCount = nil, 0
+	local invSlot, boxCount,staged,remaining = nil, 0,0,0
+	local candidates={}
 	for _, row in packet.rows or {} do
 		local slot = type(row)=="table" and row[1]
 		if type(slot)~="number" or slot%1~=0 or slot<0 or slot>=90 or items[slot] then
@@ -1817,15 +1931,29 @@ local function handleMenu(packet)
 			items[slot] = row
 			if rowIsItem(row) then
 				if slot >= 54 and slot < 90 then
-					invSlot = invSlot or slot
+					local st=row[2]
+					local n=st.count
+					if type(n)~="number" or n%1~=0 or n<=0 or not Loot.allow(st,Seller.item) then sellFinish("Неизвестный стак /sell",true) return end
+					remaining+=n
+					table.insert(candidates,{slot=slot,n=n})
 				elseif slot >= 0 and slot < 53 then
+					local st=row[2]
+					if type(st.count)~="number" or st.count%1~=0 or st.count<=0 or not Loot.allow(st,Seller.item) then sellFinish("Неизвестный стак в продаже",true) return end
 					boxCount += 1
+					staged+=st.count
 				end
 			end
 		end
 	end
 
-	if Seller.token==token and Seller.invSlot==invSlot and Seller.boxCount==boxCount then return end
+	if Seller.token and Seller.token~=token then sellFinish("Изменилось меню продажи",true) return end
+	local previousToken=Seller.token
+	Seller.token=token
+	if staged>Seller.budget or remaining+staged~=Seller.bagBefore then sellFinish("Количество в /sell не совпало с инвентарём",true) return end
+	for _,p in candidates do
+		if p.n<=Seller.budget-staged then invSlot=p.slot break end
+	end
+	if previousToken==token and Seller.invSlot==invSlot and Seller.boxCount==boxCount then return end
 	Seller.token,Seller.invSlot,Seller.boxCount=token,invSlot,boxCount
 	if invSlot then
 		local free = nil
@@ -1871,7 +1999,11 @@ local function startSell(item)
 	Seller.token = nil
 	Seller.phase = "opening"
 	Seller.startedAt = os.clock()
-	Seller.before = countItem(item)
+	Seller.before = Loot.snapshot()[item] or 0
+	Seller.budget = Loot.available(item,Loot.snapshot())
+	Seller.bagBefore=0
+	forEachStack(function(_,id,st) if id==item then Seller.bagBefore+=st.count end end,9,44)
+	if Seller.budget<=0 then Seller.phase="idle" return end
 	releaseKeys()
 	Nav.clear()
 	setStatus(("продажа: отправляю %s (%s: %d)"):format(CONFIG.SellCommand, item, Seller.before))
@@ -1904,8 +2036,8 @@ local function sellTick()
 		return
 	end
 	if Seller.phase=="sync" then
-		local left=countItem(Seller.item)
-		if left<Seller.before then
+		local left=Loot.snapshot()[Seller.item] or 0
+		if left<Seller.before and Seller.before-left<=Seller.budget and left>=(Loot.reserve[Seller.item] or 0) then
 			sellFinish(("После /sell: %s, было %d, осталось %d"):format(Seller.item,Seller.before,left),false)
 		elseif now-Seller.sentAt>CONFIG.SellStepTimeout then
 			sellFinish("Продажа не подтверждена инвентарём",true)
@@ -1928,13 +2060,26 @@ local function inEnd()
 end
 
 local function sellCheck(now)
-	for _, rule in CONFIG.SellRules do
-		local enabled = State.Sell or (State.Chorus and inEnd() and rule.item=="chorus_fruit")
-			or (State.Netherite and inNether() and rule.item==CONFIG.Netherite.item)
-		if enabled and (rule.item~=CONFIG.Netherite.item or inNether()) and now >= (Seller.cooldownUntil[rule.item] or 0) and countItem(rule.item) >= rule.at then
-			startSell(rule.item)
-			return true
-		end
+	if not Loot.previous or now<Loot.nextSell or InventoryClient.carried then return false end
+	if not State.Sell then return false end
+	local counts=Loot.snapshot()
+	local best,splitSlot,splitAmount
+	forEachStack(function(slot,id,st)
+		local surplus=id and Loot.available(id,counts) or 0
+		if surplus<=0 or (Seller.cooldownUntil[id] or 0)>now or not Loot.allow(st,id) then return end
+		if st.count<=surplus then best=id return true end
+		if not splitSlot then splitSlot,splitAmount=slot,surplus end
+	end,9,44)
+	if best then startSell(best) return true end
+	if splitSlot then
+		local st=InventoryClient.slots[splitSlot]
+		releaseKeys()
+		Nav.clear()
+		Loot.nextSell=now+1.5
+		if Loot.split(splitSlot,normId(st.id),splitAmount) then return true end
+		if InventoryClient.carried then State.Sell=false refreshUi() setStatus("Продажа приостановлена: освободи курсор") end
+		Loot.nextSell=now+5
+		return true
 	end
 	return false
 end
@@ -3158,6 +3303,152 @@ if type(ControllerClass.preTick) == "table" then
 	table.insert(ControllerClass.preTick, Flight.input)
 end
 
+function Retry.confirm(c,dt,now)
+	local p=Retry.last
+	if not p or Retry.waiting or not Farm.active or p.world~=c.world or not State[p.mode] then return false end
+	if not isPassable(clsLive(c.world,p.x,p.y,p.z)) then
+		if p.empty and c.world:getBlock(p.x,p.y,p.z)==p.id then
+			p.empty=nil
+			Retry.waiting,Retry.untilAt,Retry.countdown=p,now,nil
+			return true
+		end
+		if now-p.at>2.5 then Retry.last=nil end
+		return false
+	end
+	p.empty=(p.empty or 0)+dt
+	if p.empty<0.20 then
+		releaseKeys()
+		Nav.stepAt,Nav.moveAt=now,now
+		return true
+	end
+	Retry.last=nil
+	return false
+end
+
+function Retry.tick(c,dt,now)
+	local p=Retry.waiting
+	if not p then return false end
+	if p.world~=c.world or not State[p.mode] or State.Fly or (p.mode=="Netherite" and not inNether()) then
+		Retry.clear()
+		return false
+	end
+	Nav.stepAt,Nav.moveAt,Miner.lastCloser=now,now,now
+	if now<Retry.untilAt then
+		local left=math.ceil(Retry.untilAt-now)
+		if left~=Retry.countdown then
+			Retry.countdown=left
+			setStatus("Загрузка участка  ·  "..left.." с")
+		end
+		return true
+	end
+	if not world_isLoaded(c.world,p.x,p.z) then
+		Retry.untilAt=now+Retry.delay
+		return true
+	end
+	if c.frozen or c.uiBlocked or menuIsOpen() or (ui and ui.screen) or UserInputService:GetFocusedTextBox()
+		or Seller.phase~="idle" or Craft.running then return true end
+	local cl=clsLive(c.world,p.x,p.y,p.z)
+	local _,tier=bestTool("pickaxe")
+	if isPassable(cl) then
+		releaseKeys()
+		digReset()
+		Retry.clear()
+		setStatus("Проход свободен")
+		return false
+	end
+	if tier<(p.mode=="Mine" and CONFIG.NeedPickTier or CONFIG.Netherite.tier)
+		or c.world:getBlock(p.x,p.y,p.z)~=p.id or dangerNearLive(c.world,p.x,p.y,p.z)
+		or (c.sim.x-p.x-.5)^2+(c.sim.y-p.y)^2+(c.sim.z-p.z-.5)^2>25 then
+		Retry.clear()
+		releaseKeys()
+		dropTarget(nil)
+		return true
+	end
+	if Retry.countdown~=0 then
+		setStatus("Повторная копка  ·  "..p.x.."  "..p.y.."  "..p.z)
+		Retry.countdown=0
+	end
+	releaseMove()
+	Dig.tool="pickaxe"
+	local result=digCell(c,dt,p.x,p.y,p.z)
+	if result=="digging" and Dig.attempt>0 then
+		Retry.untilAt,Retry.countdown=now+Retry.delay,nil
+		releaseKeys()
+		digReset()
+	elseif result=="stalled" or result=="unsafe" then
+		Retry.clear()
+		releaseKeys()
+		dropTarget(30)
+	end
+	return true
+end
+if EventRemote and EventRemote:IsA("RemoteEvent") then
+	track(EventRemote.OnClientEvent:Connect(function(kind,msg,sender)
+		Retry.message(kind,msg,sender,os.clock())
+	end))
+end
+
+local Eat={nextAt=0}
+function Eat.stop()
+	if not Eat.active then return end
+	key("key.use",false)
+	if Eat.oldSlot and ctl and ctl.world==Eat.world and selectedHotbarSlot()==Eat.slot then selectSlotIndex(Eat.oldSlot) end
+	Eat.active,Eat.world,Eat.slot,Eat.oldSlot=nil,nil,nil,nil
+	Eat.nextAt=os.clock()+0.5
+end
+function Eat.food(s)
+	if not s or not FoodRules or type(FoodRules.food)~="function" then return nil end
+	local ok,f=pcall(FoodRules.food,s)
+	if not ok or type(f)~="table" or type(f.n)~="number" or f.n<=0 or f.teleport or f.potion or f.hook or f.always or f.effects and next(f.effects) then return nil end
+	return f
+end
+function Eat.tick(c,now)
+	local blocked=not State.Eat or not Panel.focused or State.Fly or c.frozen or c.uiBlocked or not interValid(inter) or inter.enabled==false or menuIsOpen() or (ui and (ui.screen or ui.container or ui.chat and ui.chat.isOpen)) or UserInputService:GetFocusedTextBox() or InventoryClient.carried or Craft.running or Seller.phase~="idle" or #Threats.list>0 or LP:GetAttribute("MC_Dead")==true
+	local ok,hp=pcall(function() return OwnData and OwnData.get("MC_Food") end)
+	if blocked or not ok or type(hp)~="number" or hp<0 or hp>20 then Eat.stop() return false end
+	if Eat.active then
+		if hp>=20 or now>=Eat.deadline or Eat.world~=c.world or selectedHotbarSlot()~=Eat.slot or not Eat.food(InventoryClient.slots[Eat.slot]) then Eat.stop() return false end
+		if hp>Eat.lastFood then Eat.deadline=now+7 Eat.lastFood=hp end
+		releaseKeys()
+		Nav.stepAt,Nav.moveAt,Miner.lastCloser=now,now,now
+		key("key.use",true)
+		return true
+	end
+	if hp>10 or now<Eat.nextAt or not InventoryClient.ready then return false end
+	local best,quality
+	for i=9,44 do
+		local f=Eat.food(InventoryClient.slots[i])
+		if f then
+			local score=f.n+(i>=36 and 20 or 0)
+			if not best or score>quality then best,quality=i,score end
+		end
+	end
+	if not best then Eat.nextAt=now+3 statusOnce("Auto Eat: нет подходящей еды") return false end
+	local old=selectedHotbarSlot()
+	if not old or inter.rightHeld then return false end
+	releaseKeys()
+	if best<36 then
+		local bar=old
+		for i=36,44 do if not InventoryClient.slots[i] then bar=i break end end
+		local id=normId(InventoryClient.slots[best].id)
+		InventoryClient:click(best,bar-36,2)
+		if not Eat.food(InventoryClient.slots[bar]) or normId(InventoryClient.slots[bar].id)~=id then Eat.nextAt=now+3 return false end
+		best=bar
+	end
+	selectSlotIndex(best)
+	if selectedHotbarSlot()~=best then Eat.nextAt=now+2 return false end
+	Eat.active,Eat.world,Eat.slot,Eat.oldSlot=true,c.world,best,old
+	Eat.lastFood,Eat.deadline=hp,now+7
+	setStatus("Auto Eat · голод "..hp.."/20")
+	key("key.use",true)
+	return true
+end
+
+if InventoryClient.changed then
+	track(InventoryClient.changed:Connect(function()
+		Loot.observe(Farm.active~=nil and not Eat.active and not Craft.running and Panel.focused or State.Chorus and not Craft.running and Panel.focused and ctl~=nil and inEnd() and not Eat.active)
+	end))
+end
 local function setFlag(k, on)
 	if destroyed then
 		return
@@ -3180,8 +3471,15 @@ local function setFlag(k, on)
 			Flight.reset()
 		end
 	end
+	if on and (k=="Mine" or k=="Netherite" or k=="Chorus") and not (State.Mine or State.Netherite or State.Chorus) then
+		if not Loot.begin() then return setStatus("Дождись загрузки инвентаря и освободи курсор") end
+	end
+	if k=="Sell" and not on and Seller.phase~="idle" then sellFinish("Продажа остановлена",true) end
+	if k=="Eat" and on and (not OwnData or type(OwnData.get)~="function" or not FoodRules or type(FoodRules.food)~="function") then return setStatus("Auto Eat: API еды недоступен") end
+	if (k=="Eat" and not on) or k=="Fly" then Eat.stop() end
 	State[k] = on
 	if k=="Mine" or k=="Netherite" or k=="Chorus" or k=="Fly" then
+		Retry.clear()
 		Farm.pause()
 		Explore.reset()
 		if k=="Fly" and on then releaseKeys() dropTarget(nil) end
@@ -3232,6 +3530,9 @@ local function setFlag(k, on)
 end
 
 local function stopAll()
+	Eat.stop()
+	if Seller.phase~="idle" then sellFinish("Продажа остановлена",true) end
+	Retry.clear()
 	Explore.reset()
 	Farm.pause()
 	Scanner.running,Scanner.ready,Scanner.found,Scanner.lastStart=nil,false,{},-math.huge
@@ -3267,6 +3568,8 @@ track(RunService.Heartbeat:Connect(function(dt)
 	local dimension=LP:GetAttribute("MC_Dimension")
 	updateHeightBounds()
 	if lastWorld and (not c or lastWorld ~= c.world or lastDimension~=dimension) then
+		Eat.stop()
+		Retry.clear()
 		Explore.reset()
 		Farm.pause()
 		Nav.blocked,Miner.blacklist={},{}
@@ -3281,6 +3584,7 @@ track(RunService.Heartbeat:Connect(function(dt)
 	end
 	lastWorld,lastDimension = c and c.world,dimension
 	if not c then
+		Eat.stop()
 		if Render.route then clearPath() end
 		return
 	end
@@ -3295,7 +3599,8 @@ track(RunService.Heartbeat:Connect(function(dt)
 		elseif State.Mine and bestTool("pickaxe") then mode="Mine" end
 	end
 	Farm.update(c,mode,now,dt)
-	if not Panel.focused then return end
+	Loot.observe(Panel.focused and (mode~=nil or State.Chorus and inEnd() and not c.uiBlocked and not Craft.running and not menuIsOpen()) and not Eat.active)
+	if not Panel.focused then Eat.stop() return end
 	Gaze.guard(c)
 	updateThreats(c, now)
 
@@ -3328,14 +3633,17 @@ track(RunService.Heartbeat:Connect(function(dt)
 	end
 
 	sellTick()
+	local currentHealth=LP:GetAttribute("MC_Health")
+	if CONFIG.StopAtHealth and type(currentHealth)=="number" and currentHealth<=CONFIG.StopAtHealth and (State.Eat or State.Mine or State.Netherite or State.Chorus) then stopAll() return end
+	if Eat.tick(c,now) then return end
 	if Chorus.phase~="idle" then
 		Chorus.rtp(c,now)
 		return
 	end
-	if not Flight.wings and (State.Sell or State.Chorus or State.Netherite) and Seller.phase == "idle" and not Craft.running and not menuIsOpen()
+	if not Retry.waiting and not State.Fly and not Flight.wings and State.Sell and Seller.phase == "idle" and not Craft.running and not menuIsOpen()
 		and not c.frozen and not c.uiBlocked and not (ui and ui.screen) and now - lastSellCheck >= 1 then
 		lastSellCheck = now
-		sellCheck(now)
+		if sellCheck(now) then return end
 	end
 
 	if State.Fly then return end
@@ -3359,11 +3667,17 @@ track(RunService.Heartbeat:Connect(function(dt)
 		end
 	end
 
+	if #Threats.list==0 and not Brain.fleeing and Retry.confirm(c,dt,now) then return end
+	if Retry.waiting then
+		if #Threats.list>0 or Brain.fleeing then Retry.clear() releaseKeys()
+		elseif Retry.tick(c,dt,now) then return end
+	end
 	if not (State.Netherite and inNether()) then craftCheck(now) end
 	if active and not Craft.running and (c.frozen or c.uiBlocked or menuIsOpen() or UserInputService:GetFocusedTextBox() or (ui and ui.screen)) then
 		releaseKeys()
 		return
 	end
+	if active and InventoryClient.carried then releaseKeys() return end
 	if not active or Craft.running or Seller.phase ~= "idle" or menuIsOpen() or c.frozen then
 		return
 	end
@@ -3483,9 +3797,9 @@ local function buildGui()
 	g.DisplayOrder=999
 	g.ZIndexBehavior=Enum.ZIndexBehavior.Sibling
 	local rgb=Color3.fromRGB
-	local base,card,sub,edge=rgb(15,17,27),rgb(25,28,43),rgb(34,38,56),rgb(53,58,79)
-	local bright,muted,accent,ice,peach=rgb(242,243,255),rgb(166,173,201),rgb(181,153,255),rgb(103,221,235),rgb(255,182,117)
-	local purple,rose=rgb(112,82,210),rgb(255,131,153)
+	local base,card,sub,edge=rgb(17,20,22),rgb(29,34,37),rgb(42,49,52),rgb(54,63,66)
+	local bright,muted,accent,ice,peach=rgb(246,249,245),rgb(167,180,182),rgb(139,246,193),rgb(100,211,242),rgb(255,185,107)
+	local rose=rgb(255,155,145)
 	local Tween=game:GetService("TweenService")
 	local medium,bold=Enum.Font.GothamMedium,Enum.Font.GothamBold
 	local function make(class,parent,x,y,w,h,color,rad)
@@ -3535,11 +3849,10 @@ local function buildGui()
 		return v
 	end
 	local function logo(parent,x,y)
-		local emblem=box(parent,x,y,22,22,rgb(255,255,255),6)
-		emblem.Rotation=45
-		gradient(emblem,ice,accent,12)
-		box(emblem,5,5,12,12,base,3)
-		box(emblem,9,9,4,4,ice,1)
+		for i=0,2 do
+			local bar=box(parent,x+i*7,y+i*4,5,22-i*4,accent,2)
+			bar.Rotation=20
+		end
 	end
 	local function window(root,w,h,pos)
 		local frame=box(root,0,0,w,h,base,16)
@@ -3551,7 +3864,7 @@ local function buildGui()
 		local function place(x,y)
 			local s=root.AbsoluteSize
 			if s.X<10 or s.Y<10 then return end
-			local top=(root==g and s.Y>=460 and x<190) and 50 or 4
+			local top=(root==g and s.Y>=420 and x<240) and 50 or 4
 			scale.Scale=math.min(1,(s.X-8)/w,math.max(1,s.Y-top-4)/h)
 			frame.Position=UDim2.fromOffset(math.clamp(x,4,math.max(4,s.X-w*scale.Scale-4)),math.clamp(y,top,math.max(top,s.Y-h*scale.Scale-4)))
 		end
@@ -3582,25 +3895,23 @@ local function buildGui()
 	local function clock(seconds)
 		return ("%02d:%02d:%02d"):format(floor(seconds/3600),floor(seconds/60)%60,floor(seconds)%60)
 	end
-	local function brand(parent)
-		logo(parent,19,17)
-		local word=label(parent,55,9,95,37,"L U C I D",19,Color3.new(1,1,1),false,bold)
-		gradient(word,accent,ice)
-	end
-	local main,fitMain=window(g,366,414,CONFIG.Gui.Position)
+	local main,fitMain=window(g,492,366,CONFIG.Gui.Position)
 	main.Name="Menu"
 	main.ZIndex=2
-	brand(main)
-	label(main,161,10,140,35,"MINER   /   07",11,muted)
-	local badge=button(g,12,10,176,35,"",base,bright,function() Panel.toggle() end)
+	local rail=box(main,0,0,123,366,rgb(27,31,34),15)
+	box(rail,107,0,16,366,rgb(27,31,34))
+	box(main,122,0,1,366,edge)
+	logo(rail,15,20)
+	label(rail,46,13,74,35,"LUCID",18,bright,false,bold)
+	local headline=label(main,139,9,270,42,"Добыча",22,bright,false,bold)
+	local badge=button(g,14,9,220,36,"",base,bright,function() Panel.toggle() end)
 	badge.Name="Watermark"
-	badge.ZIndex=1
 	stroke(badge,edge)
-	logo(badge,12,6)
-	local word=label(badge,44,0,67,35,"LUCID",15,Color3.new(1,1,1),false,bold)
-	gradient(word,accent,ice)
-	box(badge,105,10,1,15,edge)
-	local badgeInfo=label(badge,109,0,62,35,"Меню",11,ice,true)
+	logo(badge,10,7)
+	label(badge,40,0,59,36,"LUCID",15,bright,false,bold)
+	box(badge,99,10,1,16,edge)
+	local badgeInfo=label(badge,102,0,68,36,"Меню",12,accent,true,bold)
+	local fps=label(badge,168,0,47,36,"FPS",10,muted,true,bold)
 	local mapRoot=Instance.new("ScreenGui")
 	mapRoot.Name="LUCID_Map"
 	mapRoot.ResetOnSpawn=false
@@ -3623,64 +3934,86 @@ local function buildGui()
 		end
 		if main.Visible then fitMain() end
 	end
-	button(main,315,10,38,34,"×",card,muted,function() main.Visible=false shownBefore=false end).TextSize=22
+	button(main,443,12,35,32,"×",sub,bright,function() main.Visible=false shownBefore=false end).TextSize=21
 	local pages,tabs={},{}
 	local page="Farm"
+	local titles={Mine="Авто-майн",Netherite="Авто-незерит",Chorus="Хорус",Craft="Авто-крафт",Sell="Авто-продажа",Fly="Horizon",Path="Маршрут",Xray="X-Ray",Eat="Auto Eat",Farm="Добыча",Tools="Функции",Extra="Еда",Unload="Unload"}
 	local function selectPage(name)
 		page=name
+		headline.Text=titles[name]
 		for k,p in pages do p.Visible=k==page end
 		for k,tab in tabs do
 			local selected=k==page or (k=="Farm" and (page=="Mine" or page=="Netherite"))
-			tab.BackgroundColor3=selected and purple or card
-			tab.TextColor3=selected and bright or muted
+			tab.BackgroundColor3=selected and accent or rail.BackgroundColor3
+			tab.TextColor3=selected and base or muted
 		end
 	end
-	for i,entry in {{"Farm","Добыча"},{"Tools","Функции"},{"Unload","Unload"}} do
-		local k=entry[1]
-		tabs[k]=button(main,14+(i-1)*114,57,110,34,entry[2],card,muted,function() selectPage(k) end)
-		pages[k]=box(main,14,103,338,217)
+	for i,k in {"Farm","Tools","Extra","Unload"} do
+		local y=({69,116,163,260})[i]
+		tabs[k]=button(rail,10,y,103,40,titles[k],sub,muted,function() selectPage(k) end)
+		pages[k]=box(main,139,60,338,217)
 	end
-	local titles={Mine="Авто-майн",Netherite="Авто-незерит",Chorus="Хорус",Craft="Авто-крафт",Sell="Авто-продажа",Fly="Horizon",Path="Путь в мире",Xray="X-Ray"}
-	local function toggleRow(parent,k,y,description,hotkey,settings)
-		local row=box(parent,0,y,338,49,card,10)
-		label(row,12,4,182,22,titles[k],14,bright,false,bold)
-		label(row,12,24,185,19,description,11,muted)
-		label(row,190,0,43,49,hotkey,11,muted,true)
-		if settings then
-			button(row,233,6,40,37,"•••",sub,accent,function() selectPage(k) end)
+	button(rail,10,311,103,41,"Стоп  F9",rgb(66,39,39),rose,stopAll)
+	local counts={}
+	local function tile(parent,k,index,subtext,hotkey,tint,icon)
+		local x,y=((index-1)%2)*174,floor((index-1)/2)*112
+		local row=box(parent,x,y,164,104,card,13)
+		local rim=Instance.new("UIStroke")
+		rim.Color=edge
+		rim.Parent=row
+		local function flip() setFlag(k,not State[k]) end
+		local click=button(row,0,0,164,68,"",nil,bright,flip)
+		local mark=box(click,13,12,25,25,sub,7)
+		if k=="Mine" or k=="Netherite" then
+			local gem=box(mark,6,6,13,13,tint,3)
+			gem.Rotation=k=="Mine" and 45 or 15
+			box(gem,3,3,7,7,sub,2)
+			box(gem,5,5,3,3,tint,1)
+		else label(mark,0,0,25,25,icon,17,tint,true,bold) end
+		label(click,46,9,67,30,hotkey,11,muted)
+		label(click,12,39,148,27,titles[k],16,bright,false,bold)
+		local sw=button(row,111,12,42,24,"",edge,bright,flip)
+		local ball=box(sw,4,4,16,16,bright,8)
+		buttons[k]={sw=sw,ball=ball,rim=rim,tint=tint,row=row}
+		if k=="Mine" or k=="Netherite" then
+			counts[k]=label(row,12,69,101,28,subtext,11,tint)
+			button(row,114,66,40,30,"•••",sub,bright,function() selectPage(k) end)
+		elseif k=="Fly" then
+			Flight.button=button(row,10,66,144,30,"",sub,ice,Flight.cycle)
+			Flight.showAction()
+		else
+			label(row,12,68,144,26,subtext,12,muted)
 		end
-		local sw=button(row,281,11,44,26,"",edge,bright,function() setFlag(k,not State[k]) end)
-		local ball=box(sw,4,4,18,18,bright,9)
-		buttons[k]={sw=sw,ball=ball}
-		button(row,0,0,228,49,"",nil,bright,function() setFlag(k,not State[k]) end)
 	end
-	toggleRow(pages.Farm,"Mine",0,"Алмазы","F7",true)
-	toggleRow(pages.Farm,"Netherite",55,"Древние обломки","F12",true)
-	toggleRow(pages.Farm,"Chorus",110,"Энд","End")
-	toggleRow(pages.Farm,"Sell",165,"По порогу инвентаря","F8")
-	toggleRow(pages.Tools,"Xray",0,"Подсветка руды","F6")
-	toggleRow(pages.Tools,"Path",55,"Линия маршрута","")
-	toggleRow(pages.Tools,"Craft",110,"Железная кирка","Home")
-	toggleRow(pages.Tools,"Fly",165,"Полёт  ·  F10","")
-	Flight.button=button(pages.Tools,144,171,127,37,"",sub,ice,Flight.cycle)
-	Flight.showAction()
+	tile(pages.Farm,"Mine",1,"Алмазы","F7",ice)
+	tile(pages.Farm,"Netherite",2,"Обломки","F12",peach)
+	tile(pages.Farm,"Chorus",3,"Энд","End",rgb(206,175,250),"✦")
+	tile(pages.Farm,"Sell",4,"Только добыча","F8",accent,"$")
+	tile(pages.Tools,"Xray",1,"Подсветка руды","F6",ice,"◎")
+	tile(pages.Tools,"Path",2,"Линия пути","",peach,"↗")
+	tile(pages.Tools,"Craft",3,"Железная кирка","Home",bright,"+")
+	tile(pages.Tools,"Fly",4,"","F10",accent,"↑")
+	tile(pages.Extra,"Eat",1,"Голод ≤ 10/20","",accent,"+")
 	local unload=pages.Unload
 	label(unload,0,18,338,32,"Выгрузить LUCID?",19,bright,true,bold)
 	label(unload,12,58,314,48,"Все режимы будут остановлены. Карта и статистика этой сессии будут удалены.",13,muted,true).TextWrapped=true
 	button(unload,43,132,252,45,"Unload",rgb(97,42,66),rgb(255,199,210),function() destroy() end)
-	local info=box(main,14,328,338,72,card,11)
-	statusLabel=label(info,11,4,220,40,"",12,bright)
+	local info=box(main,139,289,338,63,card,11)
+	box(info,12,15,6,6,accent,3)
+	statusLabel=label(info,27,1,302,36,"",12,bright)
 	statusLabel.TextWrapped=true
-	Craft.label=label(info,11,43,218,23,"",11,accent)
-	button(info,237,14,90,44,"Стоп  F9",rgb(76,38,58),rose,stopAll)
-	function Panel.paint()
+	Craft.label=label(info,27,36,302,21,"",11,muted)
+		function Panel.paint()
 		for k,obj in buttons do
 			local on=State[k]==true
 			if obj.last==on then continue end
 			local init=obj.last==nil
 			obj.last=on
 			local x=on and 22 or 4
-			local col=on and purple or edge
+			local col=on and obj.tint or edge
+			obj.rim.Color=on and obj.tint or edge
+			obj.ball.BackgroundColor3=on and base or bright
+			obj.row.BackgroundColor3=on and rgb(35,45,46) or card
 			if init then
 				obj.sw.BackgroundColor3=col
 				obj.ball.Position=UDim2.fromOffset(x,4)
@@ -3695,13 +4028,13 @@ local function buildGui()
 	logo(map,19,17)
 	local mapName=label(map,53,8,255,38,"",16,bright,false,bold)
 	button(map,315,10,38,34,"×",card,muted,closeMap).TextSize=22
-	local canvas=box(map,14,55,338,214,rgb(20,23,36),10)
+	local canvas=box(map,14,55,338,214,rgb(19,25,27),10)
 	canvas.ClipsDescendants=true
 	for i=-5,5 do box(canvas,169+i*30,0,1,214,sub) end
 	for i=-3,3 do box(canvas,0,107+i*30,338,1,sub) end
 	local layer=box(canvas,0,0,338,214)
 	local cursor=box(canvas,164,102,10,10,bright,5)
-	stroke(cursor,purple)
+	stroke(cursor,accent)
 	local empty=label(canvas,10,85,318,46,"Маршрут появится после старта",13,muted,true)
 	local coords=label(canvas,10,4,235,24,"",11,muted)
 	local zoomBtn=button(canvas,274,8,56,31,"1×",sub,bright,function() zoom=zoom%4+1 end)
@@ -3783,24 +4116,24 @@ local function buildGui()
 	end
 	local settingsStats={}
 	for _,k in {"Mine","Netherite"} do
-		local p=box(main,14,103,338,217)
+		local p=box(main,139,60,338,217)
 		pages[k]=p
 		button(p,0,0,85,34,"‹ Назад",sub,muted,function() selectPage("Farm") end)
-		label(p,99,0,228,34,titles[k],16,bright,false,bold)
+		
 		local summary=box(p,0,44,338,67,card,10)
 		label(summary,12,6,310,23,k=="Mine" and "Алмазы за сессию" or "Древние обломки за сессию",12,muted)
 		settingsStats[k]=label(summary,12,28,310,32,"",16,ice,false,bold)
 		local open=button(p,0,121,338,45,"",Color3.new(1,1,1),bright,function()
 			if not mapRoot.Parent then return setStatus("Не удалось открыть окно карты") end
 			mapMode=k
-			shownBefore=g.AbsoluteSize.X<770
+			shownBefore=g.AbsoluteSize.X<900
 			if shownBefore then main.Visible=false end
 			mapRoot.Enabled=true
 			fitMap()
 			paintMap()
 		end)
-		gradient(open,rgb(113,81,202),rgb(67,107,178),9)
-		label(open,0,0,338,45,"Открыть карту",14,bright,true,bold)
+		gradient(open,accent,ice,9)
+		label(open,0,0,338,45,"Открыть карту",14,base,true,bold)
 		button(p,0,175,338,37,"Сменить направление",sub,accent,function()
 			if Farm.active~=Farm.rows[k] or not ctl then return setStatus("Сначала включи этот режим добычи") end
 			local id=Explore.heading or ((floor(ctl.yaw/90+0.5)+1)%4+1)
@@ -3811,15 +4144,19 @@ local function buildGui()
 		end)
 	end
 	selectPage("Farm")
-	local elapsed=0
+	local elapsed,frames=0,0
 	track(RunService.Heartbeat:Connect(function(dt)
 		if destroyed then return end
 		elapsed+=dt
+		frames+=1
 		if elapsed<0.25 then return end
-		elapsed=0
+		fps.Text=math.round(frames/elapsed).." FPS"
+		elapsed,frames=0,0
+		counts.Mine.Text="Алмазы  "..Farm.rows.Mine.amount
+		counts.Netherite.Text="Обломки  "..Farm.rows.Netherite.amount
 		local r=Farm.active
-		badge.Visible=not main.Visible or g.AbsoluteSize.Y>=460 or main.Position.X.Offset>=190
-		badgeInfo.Text=r and (r==Farm.rows.Mine and "D  " or "N  ")..r.amount or "Меню"
+		badge.Visible=not main.Visible or g.AbsoluteSize.Y>=420 or main.Position.X.Offset>=240
+		badgeInfo.Text=r and (r==Farm.rows.Mine and "Алм. " or "Обл. ")..r.amount or "Меню"
 		if main.Visible and settingsStats[page] then
 			local row=Farm.rows[page]
 			settingsStats[page].Text=("%d    /    %s"):format(row.amount,clock(row.elapsed))
@@ -3833,6 +4170,9 @@ end
 destroy = function()
 	if destroyed then return end
 	destroyed = true
+	Eat.stop()
+	if Seller.phase~="idle" then sellFinish("Продажа остановлена",true) end
+	Retry.clear()
 	if Panel.mapGui then Panel.mapGui:Destroy() Panel.mapGui=nil end
 	Farm.pause()
 	Craft.abort = true
