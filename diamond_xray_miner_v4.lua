@@ -1,7 +1,7 @@
 --!nocheck
 --[[
-	LUCID • Miner v27 Premium | Luau | diamond_xray_miner_v4.lua (v26, 416d1c57)
-	Netherite: добыча Y=0..25 без фиксированной высоты тоннеля, непрерывный маршрут и восстановление после рассинхронизации.
+	LUCID • Miner v28 Classic | Luau | diamond_xray_miner_v4.lua (v27, 992d8f24)
+	Netherite: навигация v20, короткие отрезки, частичные пути к руде, Y=0..25; актуальные визуалы и прочие функции.
 	Авторские текстуры неба, частиц и тумана. Настройки эффектов изначально выключены.
 	Авто-майн и авто-незерит продолжают тоннель на текущей высоте без разворотов по таймеру.
 	Если нет безопасной клетки, работа приостанавливается. Учитываются только загруженные блоки.
@@ -43,7 +43,7 @@ local CONFIG = {
 
 	OreNames = { "diamond_ore", "deepslate_diamond_ore" }, -- TextureIds.lua
 	-- Dump_121052588875852: BlockRegistry.txt, SurvivalItems.txt (incorrect_for_iron_tool).
-	Netherite = {names={"ancient_debris"}, item="ancient_debris", tier=4, minLevel=0, maxLevel=25, roofScan=6, roofThickness=2, depthRanges={16,32,64}, depthNodes={3000,6500,12000}},
+	Netherite = {names={"ancient_debris"}, item="ancient_debris", tier=4, minLevel=0, maxLevel=25, roofScan=8, roofThickness=1, depthRanges={12,24,48}, depthNodes={2000,4000,7000}},
 	NetheriteColor = Color3.fromRGB(255, 140, 50),
 	ChorusNames = { "chorus_plant", "chorus_flower" }, -- chorus_plant есть в TextureIds.lua, chorus_flower резолвится в рантайме
 
@@ -65,12 +65,12 @@ local CONFIG = {
 	-- Прицел и копка
 	TurnRate = 540, -- градусов в секунду
 	AimToleranceDeg = 4,
-	MineYawRate = 270, MinePitchRate = 162, MineResponse = 17, -- градусы/с, градусы/с, 1/с
+	MineYawRate = 315, MinePitchRate = 190, MineResponse = 20, -- градусы/с, градусы/с, 1/с
 	FirstScanWait = 0.65,
-	NetherScanInterval = 0.55, NetherTunnel = 12, NetherRetry = 6,
-	NetherForwardLook=64, NetherExtendAt=4, NetherPathTrim=48, NetherLoadWait=2.5, NetherVerticalNodes=600,
-	NetherNearRadius=5,NetherNearInterval=.15,NetherEscapeNodes=256,
-	NetherOreNodes=900, NetherOreThink=.85, NetherStall=1.8, NetherOreStall=3, NetherGravelWait=1.2, NetherBlockRetry=.25,
+	NetherScanInterval = 0.45, NetherTunnel = 16, NetherRetry = 3,
+	NetherForwardLook=64, NetherLoadWait=2.5, NetherVerticalNodes=600,
+	NetherNearRadius=4,NetherNearInterval=.15,NetherEscapeNodes=128,
+	NetherOreNodes=2400, NetherOreThink=.9, NetherPlanWeight=8, NetherStall=2.8, NetherOreStall=4.5, NetherGravelWait=1.2, NetherBlockRetry=.25,
 	-- Dump_121052588875852: Survival.Inventory.click, UI.Screens, Combat, UI.UIRoot.
 	-- Порог лечения и задержки выбраны локально.
 	Rescue = {lowHp=10, offhand=45, swapButton=40, swapType=2, totem="totem_of_undying", turnAfter=2.5},
@@ -1393,7 +1393,7 @@ function Depth.safe(c)
 	return Depth.inRange(y) and world_isLoaded(c.world,x,z) and Depth.covered(c.world,x,y,z)
 end
 function Depth.needsEntry(c)
-	return Depth.enrolled~=c.world or not Depth.safe(c)
+	return not Depth.safe(c)
 end
 function Depth.ready(c)
 	local x,y,z=floor(c.sim.x),floor(c.sim.y+1e-4),floor(c.sim.z)
@@ -1405,13 +1405,9 @@ end
 function Depth.edge(read,sx,sy,sz,x,y,z,kind,transfer,originY,originCovered)
 	if not Depth.inRange(y) and (not transfer or Depth.distance(sy)==0 or Depth.distance(y)>Depth.distance(sy)) then return false end
 	if not transfer then
-		if not Depth.stand(read,x,y,z) or not Depth.roof(read,sx,sy,sz) then return false end
-		-- An uphill step must leave a roof over both the current and destination cells.
+		if not Depth.stand(read,x,y,z) then return false end
 		if kind=="ascend" and not Depth.roof(read,sx,sy,sz,sy+2) then return false end
-		if kind=="descend" then
-			-- A drop from a ledge would otherwise cross an exposed column.
-			if not Depth.roof(read,x,sy,z) then return false end
-		end
+		if kind=="descend" and not Depth.roof(read,x,sy,z) then return false end
 		return true
 	end
 	-- Entry can recover from outside the farming band, without deliberately
@@ -1454,6 +1450,7 @@ local function makePlanner(world, spec)
 		local sx, sy, sz = spec.sx, spec.sy, spec.sz
 		local range = spec.range or CONFIG.PathRange
 		local now = os.clock()
+		local deadline=spec.ore and now+CONFIG.NetherOreThink or math.huge
 		local memo = {}
 		local blocked = spec.blocked or {}
 		local threats = spec.threats or {}
@@ -1540,7 +1537,7 @@ local function makePlanner(world, spec)
 			if not hx then
 				return 0
 			end
-			return (math.abs(x - hx) + math.abs(z - hz) + math.abs(y - hy) * 1.5)*(spec.ore and 4 or 1)
+			return math.abs(x - hx) + math.abs(z - hz) + math.abs(y - hy) * 1.5
 		end
 		local function nkey(x, y, z)
 			return ((x - sx + 1024) * 2048 + (z - sz + 1024)) * 512 + (y + 64)
@@ -1550,15 +1547,13 @@ local function makePlanner(world, spec)
 		local nodes = {}
 		local start = { x = sx, y = sy, z = sz, g = 0, kind = "start", closed = false }
 		nodes[nkey(sx, sy, sz)] = start
-		open:push(heur(sx, sy, sz), start)
+		local weight=spec.weight or 1
+		open:push(heur(sx, sy, sz)*weight, start)
 
 		local function relax(par, x, y, z, cost, kind)
 			if sealed then
 				if not Depth.edge(cls,par.x,par.y,par.z,x,y,z,kind,spec.depthTransfer,spec.depthOriginY or sy,par.sheltered or spec.depthOriginCovered) then return end
-				if spec.depthTransfer then
-					if not Depth.roof(cls,x,y,z) then cost+=14 end
-					if Depth.seen[key3(x,y,z)] then cost+=9 end
-				end
+				if spec.depthTransfer and not Depth.roof(cls,x,y,z) then cost+=14 end
 			end
 			if isBlocked(x, y, z) then
 				return
@@ -1580,7 +1575,7 @@ local function makePlanner(world, spec)
 			end
 			n.g, n.parent, n.kind = g, par, kind
 			if spec.depthTransfer then n.sheltered=par.sheltered or spec.depthOriginCovered or Depth.roof(cls,x,y,z) end
-			open:push(g + heur(x, y, z), n)
+			open:push(g + heur(x, y, z)*weight, n)
 		end
 
 		local best, bestScore = start, -1e18
@@ -1592,7 +1587,7 @@ local function makePlanner(world, spec)
 			if not n.closed then
 				n.closed = true
 				expansions += 1
-				if test(n.x, n.y, n.z, cls) and (not sealed or (Depth.stand(cls,n.x,n.y,n.z) and (not spec.depthTransfer or Depth.inRange(n.y)))) then
+				if test(n.x,n.y,n.z,cls) and (not sealed or (Depth.stand(cls,n.x,n.y,n.z) and (not spec.depthTransfer or Depth.inRange(n.y)))) then
 					goalNode = n
 					break
 				end
@@ -1602,14 +1597,10 @@ local function makePlanner(world, spec)
 				else
 					sc = -heur(n.x, n.y, n.z) - n.g * 0.001
 				end
-				if spec.depthTransfer then
-					sc=-Depth.distance(n.y)*12-n.g*.06
-					if Depth.seen[key3(n.x,n.y,n.z)] then sc-=1000 end
-				end
 				if sc > bestScore then
 					best, bestScore = n, sc
 				end
-				if expansions >= maxNodes then
+				if expansions >= maxNodes or expansions%24==0 and os.clock()>=deadline then
 					break
 				end
 				if expansions % (spec.ore and 24 or 48) == 0 then
@@ -1669,7 +1660,7 @@ local function makePlanner(world, spec)
 			end
 		end
 
-		if (spec.walkOnly or spec.ore or spec.verticalExplore) and not goalNode then
+		if (spec.walkOnly or spec.verticalExplore) and not goalNode then
 			coroutine.yield(true,nil,false)
 			return
 		end
@@ -1943,17 +1934,14 @@ end
 -- Ломает клетку (bx,by,bz). Возвращает "digging" | "done" | "unsafe" | "stalled".
 -- Прицел сверяется с реальной целью игры (Interaction.target), а не с собственным расчётом:
 -- игра ломает блок, который попал под луч, поэтому мешающий блок между глазами и целью надо ломать первым.
-function Depth.oreRoof(read,x,y,z)
-	return Depth.roof(read,x,y-1,z,y) or Depth.roof(read,x,y,z,y)
-end
 function Depth.oreReach(read,px,py,pz,x,y,z)
 	if not Depth.inRange(y) or not Depth.inRange(py) then return false end
 	local horiz=math.abs(px-x)+math.abs(pz-z)
 	if not (horiz==1 and (y==py or y==py+1) or horiz==0 and (y==py-1 or y==py+2)) then return false end
-	if not Depth.roof(read,px,py,pz,horiz==0 and y or nil) or not Depth.oreRoof(read,x,y,z) then return false end
+	if not Depth.roof(read,px,py,pz,horiz==0 and y or nil) then return false end
 	if horiz==0 and y==py-1 then
 		local below=read(x,y-1,z)
-		if not solidFloor(below) or band(below,F_FALL)~=0 then return false end
+		if not solidFloor(below) or band(below,F_FALL)~=0 or not Depth.roof(read,x,y,z) then return false end
 	end
 	return true
 end
@@ -2206,9 +2194,6 @@ local function navTick(c, dt, now)
 	end
 
 	if Nav.plan then
-		if (goal.ore or goal.verticalExplore) and now-(Nav.planAt or now)>CONFIG.NetherOreThink then
-			Nav.plan=nil releaseKeys() return "failed"
-		end
 		local t0 = os.clock()
 		repeat
 			local ok, done, path, partial = pcall(Nav.plan)
@@ -2249,15 +2234,17 @@ local function navTick(c, dt, now)
 		Nav.plan = makePlanner(world, {
 			sx = cx, sy = cy, sz = cz, test = goal.test, hx = goal.hx, hy = goal.hy, hz = goal.hz, score = goal.score,
 			blocked = Nav.blocked, threats = threats, maxNodes = goal.maxNodes or (goal.ore and CONFIG.NetherOreNodes or nil), walkOnly=goal.walkOnly,
-			range=goal.range or (goal.ore and math.max(6,math.max(math.abs(cx-goal.hx),math.abs(cz-goal.hz))+6) or nil),depthTransfer=goal.depthTransfer,depthOriginY=Depth.originY,depthOriginCovered=Depth.originCovered,ore=goal.ore,verticalExplore=goal.verticalExplore,
+			range=goal.range or (goal.ore and math.max(12,math.max(math.abs(cx-goal.hx),math.abs(cz-goal.hz))+8) or nil),
+			weight=goal.ore and CONFIG.NetherPlanWeight or 1,
+			depthTransfer=goal.depthTransfer,depthOriginY=Depth.originY,depthOriginCovered=Depth.originCovered,ore=goal.ore,verticalExplore=goal.verticalExplore,
 		})
-		Nav.nextPlanAt = now + 0.4
+		Nav.nextPlanAt = now + (goal.ore and .1 or .4)
 		return "planning"
 	end
 
 	local path = Nav.path
 	if Nav.i > #path then
-		if goal.depthTransfer then releaseKeys() return "failed" end
+		if goal.depthTransfer and not Nav.partial then releaseKeys() return "failed" end
 		Nav.path = nil
 		clearPath()
 		return "planning"
@@ -3559,29 +3546,6 @@ function Explore.append(w,path,x,y,z,id,n)
 	end
 end
 
-function Explore.extend(c,now)
-	local goal,path=Explore.goal,Nav.path
-	if not goal or Nav.goal~=goal or not goal.straight or not path then return end
-	if Nav.i>CONFIG.NetherPathTrim then
-		local keep={}
-		for i=Nav.i,#path do keep[#keep+1]=path[i] end
-		if #keep>0 then
-			path=keep
-			Nav.path,Nav.i=path,1
-			Render.route=nil
-		end
-	end
-	if #path-Nav.i+1>CONFIG.NetherExtendAt then return end
-	local tail=path[#path]
-	if goal.extendTail==tail and now<(goal.extendAt or 0) then return end
-	local n=Explore.run(c,tail.x,tail.y,tail.z,now,goal.axis,false)
-	if not n then goal.extendTail,goal.extendAt=tail,now+.25 return end
-	goal.extendTail=nil
-	Explore.append(c.world,path,tail.x,tail.y,tail.z,goal.axis,n)
-	goal.dest=path[#path]
-	Render.route=nil
-end
-
 function Explore.vertical(c,x,y,z,now)
 	local goal={verticalExplore=true,tool="pickaxe",label="Новый уровень",range=8,maxNodes=CONFIG.NetherVerticalNodes}
 	local visited=table.clone(Explore.visits)
@@ -3614,7 +3578,6 @@ function Explore.next(c,now)
 		if nether then return Explore.vertical(c,x,y,z,now) end
 		return false
 	end
-	local straight=nether and not path
 	if not path then
 		path={}
 		if nether then Explore.append(c.world,path,x,y,z,id,math.min(n,CONFIG.NetherTunnel))
@@ -3627,7 +3590,7 @@ function Explore.next(c,now)
 			end
 		end
 	end
-	local goal={tunnel=true,tool="pickaxe",straight=straight,axis=id,dest=path[#path]}
+	local goal={tunnel=true,tool="pickaxe",axis=id,dest=path[#path]}
 	goal.test=function(a,b,k) local dest=goal.dest return a==dest.x and b==dest.y and k==dest.z end
 	Explore.heading,Explore.goal=id,goal
 	Nav.setGoal(goal)
@@ -3859,8 +3822,7 @@ function Miner.nearDebris(c,now)
 	return Miner.nearFound or {}
 end
 function Miner.oreAllowed(c,o)
-	local read=function(a,b,d) return clsLive(c.world,a,b,d) end
-	return Depth.inRange(o.y) and Depth.oreRoof(read,o.x,o.y,o.z)
+	return Depth.inRange(o.y)
 end
 function Miner.chooseDebris(c,now,nearOnly)
 	local ex,ey,ez=c:eyePos()
@@ -3871,7 +3833,7 @@ function Miner.chooseDebris(c,now,nearOnly)
 		for _,o in found do
 			if o.k~="debris" or not stillBlock(c,o,DebrisSet) or not Miner.oreAllowed(c,o) then continue end
 			local key=key3(o.x,o.y,o.z)
-			local reachable=Depth.oreReach(read,x,y,z,o.x,o.y,o.z)
+			local reachable=Depth.stand(read,x,y,z) and Depth.oreReach(read,x,y,z,o.x,o.y,o.z)
 			local failed=Miner.planFailed[key]
 			if listed(Miner.blacklist,o,now) then
 				-- A failed route does not condemn newly reachable ore when a tunnel opens nearby.
@@ -3926,16 +3888,6 @@ end
 local function harvestTick(c, dt, now, kind, tool)
 	local set = targetSet(kind)
 	if Miner.target and Miner.target.k~=kind then dropTarget(nil) end
-	if kind=="debris" and Miner.target and Miner.phase=="go" then
-		local close=Miner.chooseDebris(c,now,true)
-		local old=Miner.target
-		local x,y,z=curCell(c)
-		local read=function(a,b,d) return clsLive(c.world,a,b,d) end
-		if close and not Depth.oreReach(read,x,y,z,old.x,old.y,old.z) then
-			releaseKeys()
-			dropTarget(nil)
-		end
-	end
 	local function beginPickup(t)
 		if kind=="debris" then
 			Scanner.lastStart=-math.huge
@@ -3948,9 +3900,14 @@ local function harvestTick(c, dt, now, kind, tool)
 		Miner.phase, Miner.pickupAt = "pickup", nil
 		digReset()
 		setAttack(false)
+		local px,py,pz=curCell(c)
+		local stay=kind=="debris" and not Depth.covered(c.world,t.x,t.y,t.z) and not Depth.covered(c.world,t.x,t.y-1,t.z)
 		Nav.setGoal({
-			test=function(x,y,z) return x==t.x and (y==t.y or kind=="debris" and y==t.y-1) and z==t.z end,
-			hx=t.x,hy=t.y,hz=t.z,maxNodes=1600,tool=tool,label="подбор",
+			test=function(x,y,z)
+				if stay then return x==px and y==py and z==pz end
+				return x==t.x and (y==t.y or kind=="debris" and y==t.y-1) and z==t.z
+			end,
+			hx=stay and px or t.x,hy=stay and py or t.y,hz=stay and pz or t.z,maxNodes=800,tool=tool,label="подбор",
 		})
 	end
 	if kind=="debris" and Miner.target and not world_isLoaded(c.world,Miner.target.x,Miner.target.z) then
@@ -3971,6 +3928,12 @@ local function harvestTick(c, dt, now, kind, tool)
 			return true
 		end
 		dropTarget(nil) -- блок уже сломан или исчез
+	end
+	if kind=="debris" and Miner.target and Miner.phase=="go" and not Retry.last and not Retry.waiting and not Dig.key then
+		local near=Miner.chooseDebris(c,now,true)
+		if near and (not Miner.goal or not Miner.goal(curCell(c))) and key3(near.x,near.y,near.z)~=key3(Miner.target.x,Miner.target.y,Miner.target.z) then
+			releaseKeys() dropTarget(nil)
+		end
 	end
 	if not Miner.target then
 		local o = pickTarget(c, now, kind)
@@ -4093,7 +4056,6 @@ local function exploreTick(c, dt, now)
 		end
 		return
 	end
-	if Depth.active() then Explore.extend(c,now) end
 	local step=Nav.path and Nav.path[Nav.i]
 	if step then
 		local ok,why=Explore.clearCell(c.world,step.x,step.y,step.z,now)
@@ -4184,15 +4146,14 @@ end
 function Depth.tick(c,dt,now)
 	local x,y,z=curCell(c)
 	if Depth.ready(c) then
-		if Depth.goal or Depth.world or Depth.enrolled~=c.world then
+		if Depth.goal or Depth.world then
 			Depth.reset()
-			Depth.enrolled=c.world
 			Retry.clear()
 			dropTarget(nil)
 			Explore.goal=nil
 			Scanner.lastStart=-math.huge
-			statusOnce(("Y=%d · защищённый тоннель (0–25)"):format(y))
 		end
+		Depth.enrolled=c.world
 		return false
 	end
 	local relocated=Depth.x and ((x-Depth.x)^2+(y-Depth.y)^2+(z-Depth.z)^2>64)
@@ -4263,11 +4224,6 @@ local function netheriteTick(c,dt,now)
 	Explore.visit(curCell(c))
 	-- digCell owns tool selection; selecting the pickaxe here interrupts the shovel every frame.
 	if not Explore.axis then Explore.axis=((floor(c.yaw/90+.5)+1)%4+1) end
-	if not Scanner.ready and Scanner.waitUntil and now<Scanner.waitUntil then
-		releaseKeys()
-		statusOnce("Ищу обломки")
-		return
-	end
 	if harvestTick(c,dt,now,"debris","pickaxe") then
 		Explore.goal=nil
 	else
@@ -6068,7 +6024,7 @@ function Progress.tick(c,now)
 	if Depth.active() and Dig.progressAt and Dig.progressAt>Progress.last then
 		Progress.last=Dig.progressAt
 	end
-	if now-Progress.last>=(Depth.active() and 7 or CONFIG.ProgressTimeout) then Progress.recover(c,now) return true end
+	if now-Progress.last>=CONFIG.ProgressTimeout then Progress.recover(c,now) return true end
 end
 function Progress.pause(c,now)
 	clearPath()
