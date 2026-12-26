@@ -1,6 +1,6 @@
 --!nocheck
 --[[
-	LUCID • Miner v22 Premium | Luau | diamond_xray_miner_v4.lua (v21, c3ef0648)
+	LUCID • Miner v23 Premium | Luau | diamond_xray_miner_v4.lua (v22, ea099100)
 	Авторские текстуры неба, частиц и тумана. Настройки эффектов изначально выключены.
 	Авто-майн и авто-незерит продолжают тоннель на текущей высоте без разворотов по таймеру.
 	Если нет безопасной клетки, работа приостанавливается. Учитываются только загруженные блоки.
@@ -4816,12 +4816,15 @@ do
 end
 
 -- Dump_121052588875852 / Client.Look, Sky and SkySprites.
-local Visuals={theme=1,light=UserInputService.TouchEnabled==true,live={},keys={"ShaderSky","RiverMist","WorldFX"}}
+local Visuals={theme=1,nativeSky=false,light=UserInputService.TouchEnabled==true,live={},keys={"ShaderSky","RiverMist","WorldFX"}}
 function Visuals.init()
 	local V=Visuals
 	local rgb,v3=Color3.fromRGB,Vector3.new
 	local lighting=game:GetService("Lighting")
 	local cfg=CONFIG.Scene
+	local skyRadius=952
+	local skyFields={"SkyboxFrontContent","SkyboxRightContent","SkyboxBackContent","SkyboxLeftContent","SkyboxUpContent","SkyboxDownContent"}
+	local fog={changed={}}
 	V.themes={
 		{name="Сакура",brush="petal",detail="Лепестки сакуры",dust=rgb(255,181,212),mist=rgb(226,215,238),tint=rgb(255,249,250)},
 		{name="Затмение",brush="wing",detail="Лунные бабочки",dust=rgb(141,229,255),mist=rgb(141,169,211),tint=rgb(235,246,255)},
@@ -4857,15 +4860,59 @@ function Visuals.init()
 		end
 		table.clear(s.changed)
 	end
+	local function hideNative(s,now)
+		local cam=s.cam
+		local dome=cam:FindFirstChild(cfg.dome)
+		if dome and (dome~=s.dome or now>=(s.nextHide or 0)) then
+			s.dome=dome s.nextHide=now+.10
+			for _,obj in dome:GetDescendants() do
+				if obj:IsA("BasePart") then set(s,obj,"LocalTransparencyModifier",1)
+				elseif obj:IsA("SurfaceGui") or obj:IsA("BillboardGui") then set(s,obj,"Enabled",false)
+				elseif obj:IsA("Decal") or obj:IsA("Texture") then set(s,obj,"Transparency",1) end
+			end
+		end
+		local bodies=cam:FindFirstChild(cfg.bodies)
+		if bodies and bodies:IsA("Folder") then set(s,bodies,"Parent",nil) end
+	end
+	local function nativeValue(key)
+		local row=fog.changed[lighting] and fog.changed[lighting][key]
+		return row and lighting[key]==row.last and row.old or lighting[key]
+	end
+	local function applyFog(c)
+		local sky,mist=V.live.ShaderSky,V.live.RiverMist
+		local far=nativeValue("FogEnd")
+		if sky and sky.resolution and not sky.native then
+			if not sky.cam then restore(fog) return end
+			local pos=sky.cam.CFrame.Position
+			local cl=c and clsLive(c.world,math.floor(pos.X/STUDS),math.floor(pos.Y/STUDS),math.floor(pos.Z/STUDS)) or F_UNK
+			if band(cl,F_LIQ+F_UNK)==0 then
+				-- The panorama corners are sqrt(3)*radius from the camera.
+				local near=skyRadius*math.sqrt(3)+48
+				set(fog,lighting,"FogEnd",math.max(far,near+128))
+				set(fog,lighting,"FogStart",math.max(nativeValue("FogStart"),near))
+				local row=fog.changed[lighting] and fog.changed[lighting].FogColor
+				if row then pcall(revert,lighting,"FogColor",row) fog.changed[lighting].FogColor=nil end
+				return
+			end
+		end
+		if mist and mist.ready and far>STUDS*10 then
+			set(fog,lighting,"FogColor",V.themes[V.theme].mist)
+			set(fog,lighting,"FogStart",math.min(far*.18,STUDS*7))
+			set(fog,lighting,"FogEnd",math.min(far,STUDS*56))
+		else restore(fog) end
+	end
 	function V.drop(k)
 		local s=V.live[k]
 		if not s then return end
 		V.live[k]=nil
 		s.job=nil
+		if s.ownedSky then pcall(s.ownedSky.Destroy,s.ownedSky) end
+		s.native=nil s.ownedSky=nil
 		restore(s)
 		if s.root then pcall(s.root.Destroy,s.root) end
 		for _,obj in s.effects do pcall(obj.Destroy,obj) end
 		for img in s.images do pcall(img.Destroy,img) end
+		if k=="ShaderSky" or k=="RiverMist" then restore(fog) end
 	end
 	function V.reset()
 		for _,k in V.keys do V.drop(k) end
@@ -5068,7 +5115,7 @@ function Visuals.init()
 		return data.content
 	end
 	local function skyFaces(s,p)
-		local radius=952
+		local radius=skyRadius
 		local faces={}
 		for i=1,6 do
 			local normal=v3(direction(i,0,0))
@@ -5079,9 +5126,49 @@ function Visuals.init()
 			local image=make("ImageLabel",surface,{Size=UDim2.fromScale(1,1),BackgroundTransparency=1,BorderSizePixel=0})
 			faces[i]={image=image,part=part,cf=CFrame.lookAt(normal*radius,v3(0,0,0),up)}
 		end
+		s.faces=faces
+	end
+	local function lightingFX(s,p)
+		if s.effects[1] then return end
 		s.effects[1]=make("ColorCorrectionEffect",s.cam,{Name="LucidLight",TintColor=p.tint,Contrast=.035,Saturation=.06})
 		s.effects[2]=make("BloomEffect",s.cam,{Name="LucidBloom",Intensity=.115,Size=18,Threshold=1.16})
-		s.faces=faces
+	end
+	local function clearNative(s)
+		if s.ownedSky then pcall(s.ownedSky.Destroy,s.ownedSky) end
+		for _,obj in s.nativeTargets or {} do
+			local row=s.changed[obj]
+			if row then
+				for key,item in row do pcall(revert,obj,key,item) end
+				s.changed[obj]=nil
+			end
+		end
+		s.native=nil s.ownedSky=nil s.nativeTargets=nil
+	end
+	local function installNative(s,staged)
+		local sky=lighting:FindFirstChildOfClass("Sky")
+		local ok,err=pcall(function()
+			if not sky then
+				sky=Instance.new("Sky")
+				s.ownedSky=sky
+				sky.Name="LucidCustomSky"
+			end
+			s.nativeTargets=s.nativeTargets or {}
+			if not table.find(s.nativeTargets,sky) then table.insert(s.nativeTargets,sky) end
+			for i,key in skyFields do
+				set(s,sky,key,staged[i].content)
+				assert(sky[key]==staged[i].content,"Sky content rejected")
+			end
+			set(s,sky,"CelestialBodiesShown",false)
+			set(s,sky,"StarCount",0)
+			if not sky.Parent then sky.Parent=lighting end
+		end)
+		if not ok then
+			clearNative(s)
+			s.nativeFailure=tostring(err)
+			return false
+		end
+		s.native=sky
+		return true
 	end
 	local function skyBake(s,p)
 		root(s,"Panorama")
@@ -5101,18 +5188,24 @@ function Visuals.init()
 				staged[i]=upload(s,buf,size,size)
 				if not staged[i] then
 					for _,img in staged do free(s,img) end
-					if not s.faces then error("Недостаточно памяти для неба") end
+					if not s.resolution then error("Недостаточно памяти для неба") end
 					s.progress=nil s.lowMemory=true
 					return
 				end
 				coroutine.yield()
 			end
-			if not s.faces then skyFaces(s,p) end
-			for i,q in s.faces do
-				q.image.ImageContent=staged[i].content
-				free(s,q.data)
-				q.data=staged[i]
+			local native=V.nativeSky and not s.nativeFailure and installNative(s,staged)
+			if not native then
+				if s.native then clearNative(s) end
+				if not s.faces then skyFaces(s,p) end
+				for i,q in s.faces do q.image.ImageContent=staged[i].content end
 			end
+			for _,img in s.textures or {} do free(s,img) end
+			s.textures=staged
+			if s.faces then
+				for i,q in s.faces do q.data=staged[i] end
+			end
+			lightingFX(s,p)
 			s.resolution=size
 			coroutine.yield()
 		end
@@ -5132,21 +5225,20 @@ function Visuals.init()
 	end
 	function V.ShaderSky(s,c,now,p)
 		bake(s,p,skyBake)
-		if not s.faces then return end
+		if not s.resolution then return end
 		s.start=s.start or now
-		local yaw=CFrame.Angles(0,(now-s.start)*.004,0)
-		local pos=s.cam.CFrame.Position
-		for _,f in s.faces do f.part.CFrame=yaw*f.cf+pos end
-		if now<(s.next or 0) then return end
-		s.next=now+.25
-		local dome=s.cam:FindFirstChild(cfg.dome)
-		if dome then
-			for _,obj in dome:GetChildren() do
-				if obj:IsA("BasePart") then set(s,obj,"LocalTransparencyModifier",1) end
+		if s.native and s.native.Parent~=lighting then
+			if not installNative(s,s.textures) then
+				skyFaces(s,p)
+				for i,q in s.faces do q.image.ImageContent=s.textures[i].content q.data=s.textures[i] end
 			end
 		end
-		local bodies=s.cam:FindFirstChild(cfg.bodies)
-		if bodies and bodies:IsA("Folder") then set(s,bodies,"Parent",nil) end
+		if s.faces then
+			local yaw=CFrame.Angles(0,(now-s.start)*.004,0)
+			local pos=s.cam.CFrame.Position
+			for _,f in s.faces do f.part.CFrame=yaw*f.cf+pos end
+		end
+		hideNative(s,now)
 	end
 	-- An attachment in world space holds a hand-drawn sprite. Scale units are studs.
 	local function spriteInstance(s,content,kind,w,h,color)
@@ -5231,19 +5323,7 @@ function Visuals.init()
 		end
 	end
 	V.WorldFX=drift
-	function V.RiverMist(s,c,now,p)
-		drift(s,c,now,p)
-		if not s.ready then return end
-		local record=s.changed[lighting] and s.changed[lighting].FogEnd
-		local far=record and lighting.FogEnd==record.last and record.old or lighting.FogEnd
-		if far>STUDS*10 then
-			set(s,lighting,"FogColor",p.mist)
-			set(s,lighting,"FogStart",math.min(far*.18,STUDS*7))
-			set(s,lighting,"FogEnd",math.min(far,STUDS*56))
-		else
-			restore(s)
-		end
-	end
+	V.RiverMist=drift
 	local function finite(x)
 		return type(x)=="number" and x==x and math.abs(x)<1e8
 	end
@@ -5256,7 +5336,7 @@ function Visuals.init()
 		V[k](s,c,now,p)
 	end
 	function V.step(now)
-		if not (State.ShaderSky or State.RiverMist or State.WorldFX) then return end
+		if not (State.ShaderSky or State.RiverMist or State.WorldFX) then restore(fog) return end
 		local cam,c=workspace.CurrentCamera,ctl
 		if not cam or not ctlValid(c) or LP:GetAttribute("MC_Dead")==true or not (finite(c.sim.x) and finite(c.sim.y) and finite(c.sim.z)) then
 			V.reset() return
@@ -5276,6 +5356,7 @@ function Visuals.init()
 				setStatus(k.." · ошибка, отключено")
 			end
 		end
+		applyFog(c)
 	end
 end
 
@@ -6076,7 +6157,7 @@ local function buildGui()
 	local hand=label(pages.Protection,2,214,284,32,"",15,muted)
 	do
 		local p=pages.Visuals
-		local preset,quality,brush,skyNote
+		local preset,quality,brush,skyNote,mode
 		local function update()
 			local t=Visuals.themes[Visuals.theme]
 			preset.Text=t.name.."   ›"
@@ -6095,16 +6176,24 @@ local function buildGui()
 			update()
 		end)
 		quality.Name="EffectQuality"
-		skyNote=toggle(p,"ShaderSky",51,66,"Панорамное небо")
-		brush=toggle(p,"WorldFX",117,66,"Частицы")
-		toggle(p,"RiverMist",183,66,"Туман у земли")
+		skyNote=toggle(p,"ShaderSky",48,56,"Панорамное небо")
+		brush=toggle(p,"WorldFX",104,56,"Частицы")
+		toggle(p,"RiverMist",160,56,"Туман у земли")
+		mode=button(p,0,220,288,31,"Рендер: Панорама",sub,accent,function()
+			Visuals.nativeSky=not Visuals.nativeSky
+			mode.Text=Visuals.nativeSky and "Рендер: Skybox" or "Рендер: Панорама"
+			Visuals.drop("ShaderSky")
+		end)
+		mode.Name="SkyRenderer"
 		update()
 		function Panel.skyInfo()
 			local s=Visuals.live.ShaderSky
 			local msg="Панорамное небо"
 			if s and s.lowMemory then msg="Мало памяти · упрощённое небо"
 			elseif s and s.progress then msg="Прорисовка  "..s.progress.."%"
-			elseif s and s.ready then msg=Visuals.themes[Visuals.theme].name.."  ·  360°" end
+			elseif s and s.ready then
+				msg=Visuals.themes[Visuals.theme].name.."  ·  "..(s.native and "Skybox" or s.nativeFailure and "Резерв" or "Панорама")
+			end
 			if skyNote.Text~=msg then skyNote.Text=msg end
 		end
 	end
