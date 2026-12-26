@@ -1,6 +1,6 @@
 --!nocheck
 --[[
-	diamond_xray_miner.lua  v4  -  X-ray алмазов + авто-майн с поиском пути + безопасность + авто-крафт кирки +
+	diamond_xray_miner.lua  v5  -  X-ray алмазов + авто-майн с поиском пути + безопасность + авто-крафт кирки +
 	                               авто-хорус в Энде + авто-продажа (Delta, Luau)
 
 	Что делает:
@@ -15,7 +15,9 @@
 	  Путь        Проецирует на экран линию маршрута и клетки, которые будут сломаны (CONFIG.ShowPath).
 	  Авто-крафт  Нет подходящей кирки: из железа, палок и досок крафтит железную кирку, при необходимости ставит верстак,
 	              крафтит, ломает верстак.
-	  Полёт       Штатный либо локальный. Прыжок вверх, приседание вниз, скорость ×0.5–4.
+	  Полёт       В Creative штатный, в Survival с элитрами прыжок и планирование. Ракета расходуется только по кнопке.
+	              Без элитр остаётся локальный режим v4, вертикальное перемещение может откатываться.
+	  Эндермен    Не вызывает бегство. При активном майне, хорусе, крафте или полёте камера отводится от глаз.
 	  Хорус       В Энде берёт топор, ломает основания растений хоруса, собирает дроп и при пустых сканах запрашивает /rtp.
 	  Авто-продажа Каждый предмет из CONFIG.SellRules продаётся через /sell, когда набралось нужное число
 	              (алмаз 16, хорус-фрукт 96).
@@ -65,6 +67,8 @@ local CONFIG = {
 	-- Безопасность
 	MaxFall = 2, -- максимальная безопасная высота падения в клетках
 	StopAtHealth = 6, -- остановить всё при MC_Health <= этого (nil = не проверять). Шкала 20 предполагается, не проверена
+	-- EntityTypes.txt: minecraft:enderman. Высота глаз 2.55, ширина 0.6, дальность отслеживания 128.
+	Enderman = {eyeHeight=2.55, radius=0.3, range=128, marginDeg=9},
 	ThreatScale = 1.0, -- множитель радиусов опасности из таблицы HOSTILE
 	FleeSafeDist = 20, -- до какого расстояния от мобов убегать
 	FleeResumeSec = 3, -- сек без угроз до возврата к работе
@@ -109,7 +113,7 @@ local HOSTILE = {
 	wither_skeleton = 14, creeper = 12, spider = 10, cave_spider = 10, witch = 14, pillager = 18, vindicator = 14,
 	evoker = 16, ravager = 14, phantom = 16, slime = 8, magma_cube = 8, blaze = 16, ghast = 30, piglin_brute = 14,
 	zoglin = 14, hoglin = 12, silverfish = 6, endermite = 8, shulker = 16, guardian = 14, elder_guardian = 16,
-	warden = 30, vex = 14, breeze = 14, creaking = 14, enderman = 6, ender_dragon = 40,
+	warden = 30, vex = 14, breeze = 14, creaking = 14, ender_dragon = 40,
 }
 
 ---------------------------------------------------------------------------
@@ -822,6 +826,86 @@ local function toLocalX(x)
 	return x
 end
 
+-- Dump_121052588875852: EntityTypes.txt и Entity.Defs.Mobs2, Entities.onMove.
+-- Векторы в блоках от глаз игрока. +Y вверх, pitch положителен вниз.
+-- Угловой запас на движение моба выбран локально. Порог агрессии сервера неизвестен.
+local Gaze = {eyes={}, world=nil}
+function Gaze.sample(c)
+	local eyes=Gaze.eyes
+	table.clear(eyes)
+	Gaze.world=c.world
+	if not (Entities and type(Entities.all)=="function") then return end
+	local ok,all=pcall(Entities.all)
+	if not ok or type(all)~="table" then return end
+	local ex,ey,ez=c:eyePos()
+	local function add(x,y,z,height)
+		if type(x)~="number" or type(y)~="number" or type(z)~="number" then return end
+		local dx,dy,dz=toLocalX(x)-ex,y+height-ey,z-ez
+		local d2=dx*dx+dy*dy+dz*dz
+		if not (d2>1e-8 and d2<=CONFIG.Enderman.range^2) then return end
+		local d=math.sqrt(d2)
+		local margin=math.rad(CONFIG.Enderman.marginDeg)+math.atan2(CONFIG.Enderman.radius,d)
+		eyes[#eyes+1]={dx/d,dy/d,dz/d,math.cos(math.min(margin,math.rad(75)))}
+	end
+	for _,e in all do
+		if type(e)~="table" or e.removed or e.dead or (e.type~="minecraft:enderman" and e.type~="enderman") then continue end
+		local height=type(e.def)=="table" and e.def.eyeHeight
+		if type(height)~="number" or not (height>0 and height<5) then height=CONFIG.Enderman.eyeHeight end
+		add(e.x,e.y,e.z,height)
+		if e.tx~=e.x or e.ty~=e.y or e.tz~=e.z then add(e.tx,e.ty,e.tz,height) end
+	end
+end
+
+function Gaze.risky(dx,dy,dz)
+	for _,e in Gaze.eyes do
+		if dx*e[1]+dy*e[2]+dz*e[3]>=e[4] then return true end
+	end
+	return false
+end
+
+function Gaze.blocked(yaw,pitch)
+	if #Gaze.eyes==0 then return false end
+	local y,p=math.rad(yaw),math.rad(pitch)
+	return Gaze.risky(-math.sin(y)*math.cos(p),-math.sin(p),math.cos(y)*math.cos(p))
+end
+
+function Gaze.safePitch(yaw)
+	-- Сначала опустить взгляд, сохраняя курс. У края острова глаза могут быть ниже нас.
+	for _,pitch in {38,58,78,89,18,0,-25,-55,-85} do
+		if not Gaze.blocked(yaw,pitch) then
+			return pitch
+		end
+	end
+	return nil
+end
+
+function Gaze.avoid(c)
+	if c.world~=Gaze.world or #Gaze.eyes==0 then return false end
+	local changed=false
+	local a=c.aim
+	if a and Gaze.risky(a.X,a.Y,a.Z) then c.aim=nil changed=true end
+	if not Gaze.blocked(c.yaw,c.pitch) then return changed end
+	local safe=Gaze.safePitch(c.yaw)
+	if safe then c.pitch=safe return true end
+	for _,offset in {90,-90,180} do
+		if not Gaze.blocked(c.yaw+offset,55) then c.yaw+=offset c.pitch=55 return true end
+	end
+	return true
+end
+
+function Gaze.guard(c,input)
+	if destroyed or c~=ctl or c.frozen or c.uiBlocked or c.sleepYaw or c.vehicle then return end
+	if not (State.Chorus or State.Mine or State.Fly or State.Craft) then
+		if #Gaze.eyes>0 then table.clear(Gaze.eyes) end
+		return
+	end
+	Gaze.sample(c)
+	if Gaze.avoid(c) then
+		if input then input.pitch,input.yaw=c.pitch,c.yaw end
+		if inter and inter.leftHeld and (State.Chorus or State.Mine) then setAttack(false) end
+	end
+end
+
 local function updateThreats(c, now)
 	if now - Threats.updatedAt < 0.2 then
 		return
@@ -1186,14 +1270,17 @@ local function aimAt(c, tx, ty, tz, dt)
 	-- Controller.lookVec: dir = (-sin(yaw)cos(p), -sin(p), cos(yaw)cos(p))
 	local yawT = h > 0.05 and math.deg(math.atan2(-dx, dz)) or c.yaw
 	local pitchT = math.deg(-math.atan2(dy, math.max(h, 1e-4)))
+	local blocked=Gaze.blocked(yawT,pitchT)
+	if blocked then pitchT=Gaze.safePitch(yawT) or c.pitch end
 	local dyaw = ((yawT - c.yaw + 180) % 360) - 180
 	local dpitch = pitchT - c.pitch
 	local maxStep = CONFIG.TurnRate * math.max(dt, 1 / 120)
 	c.yaw = c.yaw + math.clamp(dyaw, -maxStep, maxStep)
 	c.pitch = math.clamp(c.pitch + math.clamp(dpitch, -maxStep, maxStep), -90, 90)
+	local diverted=Gaze.avoid(c)
 	local tol = CONFIG.AimToleranceDeg
 	local yawOk = h < 0.3 or math.abs(dyaw) <= tol
-	return yawOk and math.abs(dpitch) <= tol, dyaw, dpitch
+	return not blocked and not diverted and yawOk and math.abs(dpitch) <= tol, dyaw, dpitch, blocked or diverted
 end
 
 local function releaseMove()
@@ -1204,7 +1291,11 @@ end
 
 local function walkToward(c, dt, tx, tz, jump, sprint)
 	local _, ey = c:eyePos()
-	local _, dyaw = aimAt(c, tx, ey, tz, dt)
+	local _,dyaw,_,diverted=aimAt(c,tx,ey,tz,dt)
+	if diverted then
+		local yaw=math.deg(math.atan2(c.sim.x-tx,tz-c.sim.z))
+		dyaw=((yaw-c.yaw+180)%360)-180
+	end
 	key("key.forward", math.abs(dyaw) < 35)
 	key("key.jump", jump == true)
 	key("key.sprint", sprint == true)
@@ -1301,7 +1392,12 @@ local function digCell(c, dt, bx, by, bz)
 	equipTool(kind)
 
 	local off = ALT[Dig.alt]
-	local aimed = aimAt(c, tx + 0.5 + off[1], ty + 0.5 + off[2], tz + 0.5 + off[3], dt)
+	local aimed,_,_,diverted = aimAt(c, tx + 0.5 + off[1], ty + 0.5 + off[2], tz + 0.5 + off[3], dt)
+	if diverted then
+		setAttack(false)
+		if os.clock()-Dig.since>CONFIG.DigStallSec then return "stalled" end
+		return "digging"
+	end
 	local t = inter and rawget(inter, "target")
 	local match
 	if inter then
@@ -1974,7 +2070,9 @@ local function craftThread(plan)
 				if v.Magnitude < 0.001 then return false,"цель слишком близко" end
 				local old = c.aim
 				local function click()
-					c.aim = v.Unit
+					local u=v.Unit
+					if Gaze.risky(u.X,u.Y,u.Z) then return false,"в направлении взгляда эндермен" end
+					c.aim = u
 					local hit = actor:pick()
 					if not hit or not accept(hit) then return false,"цель перекрыта" end
 					if Entities and Entities.targeted and Entities.targeted() then return false,"мешает сущность" end
@@ -1984,6 +2082,7 @@ local function craftThread(plan)
 				end
 				local ok, used, reason = pcall(click)
 				c.aim = old
+				Gaze.avoid(c)
 				if not ok then error(used,0) end
 				return used,reason
 			end
@@ -2120,8 +2219,8 @@ local function craftThread(plan)
 		local dt = step()
 		free()
 		if not tableHere() or dangerNearLive(world,x,y,z) then break end
-		aimAt(c,aimX,aimY,aimZ,dt)
-		local t = actor:pick()
+		local aimed=aimAt(c,aimX,aimY,aimZ,dt)
+		local t = aimed and actor:pick()
 		local match = t and t.x==x and t.y==y and t.z==z
 		setAttack(match and not (Entities and Entities.targeted and Entities.targeted()) or false)
 	end
@@ -2633,17 +2732,89 @@ end
 -- Controller._tick передаёт ввод в preTick. PlayerPhysics.tick распознаёт двойной прыжок.
 -- Interaction ограничивает flyingSpeed значением 0.2. Множители от базовых 0.05.
 local Flight = { speeds = {0.5, 1, 1.5, 2, 3, 4}, index = 2, sim = nil }
+-- Ext.PlayerMovement.feed определяет hasGlider по надетому снаряжению.
+-- TouchContext.look и PlayerPhysics.tick: прыжок при падении раскрывает элитры.
+-- Ускорение запрашиваем обычным нажатием «Использовать» с ракетой в руке.
+function Flight.showAction()
+	if Flight.button then
+		Flight.button.Text=Flight.wings and "Ракета ↑ (−1)" or ("Скорость ×%g"):format(Flight.speeds[Flight.index])
+	end
+end
+
+function Flight.boost()
+	local c=ctl
+	if not State.Fly or not Flight.wings or not c or c.sim~=Flight.sim then return end
+	local sim=c.sim
+	if not sim.gliding then return setStatus("Дождись раскрытия элитр") end
+	if c.uiBlocked or c.frozen or c.vehicle or c.sleepYaw or menuIsOpen() or (ui and ui.screen)
+		or UserInputService:GetFocusedTextBox() or not interValid(inter) or inter.enabled==false
+		or inter.rightHeld or inter.leftHeld or LP:GetAttribute("MC_Dead")==true then
+		return setStatus("Заверши текущее действие перед запуском ракеты")
+	end
+	if (sim.rockets and #sim.rockets>0) or os.clock()<Flight.nextBoost then
+		return setStatus("Предыдущий разгон ещё действует")
+	end
+	local rocket=InventoryClient:getSelectedStack()
+	if not rocket or normId(rocket.id)~="firework_rocket" or not (type(rocket.count)=="number" and rocket.count>0) then
+		return setStatus("Выбери ракету в хотбаре и нажми «Ракета ↑»")
+	end
+	if type(InputBus.tap)~="function" then return setStatus("Не найден InputBus.tap") end
+	Gaze.sample(c)
+	local pitch=math.min(c.pitch,-45)
+	if Gaze.blocked(c.yaw,pitch) then return setStatus("Эндермен на линии взгляда. Повернись в сторону") end
+	local oldPitch=c.pitch
+	c.pitch=pitch
+	if c.aim or inter:pick() or (Entities and Entities.targeted and Entities.targeted()) then
+		c.pitch=oldPitch
+		Gaze.avoid(c)
+		return setStatus("Освободи прицел и направь его в небо")
+	end
+	if not sim.gliding or c~=ctl or c.sim~=sim or InventoryClient:getSelectedStack()~=rocket then
+		c.pitch=oldPitch
+		return
+	end
+	Flight.nextBoost=os.clock()+1.2
+	InputBus.tap("key.use")
+	setStatus("Нажато использование ракеты. Направляй полёт камерой")
+end
+
+function Flight.wingInput(c,input)
+	local sim=c.sim
+	if c.frozen or c.uiBlocked or c.vehicle or c.sleepYaw or menuIsOpen() or not sim.hasGlider
+		or UserInputService:GetFocusedTextBox() or os.clock()>=Flight.deadline then return end
+	if sim.gliding then Flight.airborne=true return end
+	if Flight.airborne or Flight.opened then return end
+	if not Flight.released then
+		Flight.released=true
+		input.jump=false
+	elseif sim.onGround and not Flight.jumped then
+		Flight.jumped=true
+		input.jump=true
+	elseif not sim.onGround and (sim.vy or 0)<-0.1 and not sim.keys.jump
+		and sim:_canGlide() and not sim:onClimbable() and not sim:isInLiquid() then
+		input.jump=true
+		Flight.opened=true
+	else
+		input.jump=false
+	end
+end
+
 function Flight.speed()
 	return 0.05 * Flight.speeds[Flight.index]
 end
 function Flight.cycle()
+	if Flight.wings then return Flight.boost() end
 	Flight.index = Flight.index % #Flight.speeds + 1
-	if Flight.button then Flight.button.Text = ("Скорость ×%g"):format(Flight.speeds[Flight.index]) end
+	Flight.showAction()
 	if State.Fly and Flight.sim and not Flight.localMode and Flight.sim.mayfly then Flight.sim.flyingSpeed = Flight.speed() end
 end
 function Flight.reset()
 	local sim = Flight.sim
-	if sim and Flight.localMode then
+	if Flight.wings then
+		-- Дальше элитрами управляет игра. Не сбрасываем полёт или скорость в воздухе.
+		Flight.wings=false
+		Flight.showAction()
+	elseif sim and Flight.localMode then
 		if Flight.applied then sim.vx,sim.vy,sim.vz=0,0,0 end
 	elseif sim then
 		sim.flyingSpeed = Flight.oldSpeed
@@ -2664,8 +2835,16 @@ function Flight.start(c)
 	end
 	Flight.sim, Flight.oldSpeed, Flight.wasFlying = sim, sim.flyingSpeed, sim.flying
 	Flight.stage, Flight.deadline = 0, os.clock()+1.5
-	Flight.localMode = sim.mayfly~=true
-	if Flight.localMode then
+	Flight.wings=sim.mayfly~=true and sim.hasGlider==true
+	Flight.localMode = sim.mayfly~=true and not Flight.wings
+	if Flight.wings then
+		Flight.stage,Flight.released,Flight.jumped,Flight.opened=nil,false,false,false
+		Flight.deadline,Flight.nextBoost=os.clock()+3,0
+		Flight.airborne=sim.gliding==true
+		releaseKeys()
+		dropTarget(nil)
+		Flight.showAction()
+	elseif Flight.localMode then
 		Flight.stage=nil
 		if State.Chorus or State.Mine then releaseKeys() dropTarget(nil) end
 	else
@@ -2674,8 +2853,10 @@ function Flight.start(c)
 	State.Fly = true
 	return true
 end
-function Flight.input(c, input)
-	if not State.Fly or c ~= ctl or c.sim ~= Flight.sim then return end
+function Flight.input(c,input)
+	Gaze.guard(c,input)
+	if not State.Fly or c~=ctl or c.sim~=Flight.sim then return end
+	if Flight.wings then return Flight.wingInput(c,input) end
 	if Flight.localMode then
 		-- Controller._sampleInput, PlayerPhysics._inputTick и _travelInAir.
 		-- Client.Controller.frame: 0.05 с за тик. Скорость в блоках за тик, +Y вверх.
@@ -2703,8 +2884,19 @@ end
 function Flight.check(c)
 	if not State.Fly then return end
 	if not c or Flight.sim ~= c.sim or c.vehicle or c.frozen or c.sleepYaw or c.sim.swimming
-		or Flight.localMode~=(c.sim.mayfly~=true) then
+		or (Flight.localMode or Flight.wings or false)~=(c.sim.mayfly~=true) then
 		Flight.reset()
+	elseif Flight.wings then
+		if c.sim.gliding and c.sim.hasGlider then
+			if not Flight.airborne then setStatus("Элитры раскрыты. Выбери ракету для подъёма") end
+			Flight.airborne=true
+			return
+		end
+		if not Flight.airborne and c.sim.hasGlider and os.clock()<Flight.deadline then return end
+		local landed=Flight.airborne
+		Flight.reset()
+		refreshUi()
+		return setStatus(landed and "Планирование завершено" or "Элитры не раскрылись. Проверь место для прыжка")
 	elseif Flight.localMode then
 		return
 	elseif c.sim.flying then
@@ -2776,8 +2968,10 @@ local function setFlag(k, on)
 		end
 	end
 	refreshUi()
-	if k=="Fly" and on and Flight.localMode then
-		setStatus("Локальный полёт. Прыжок ↑, приседание ↓. Автодвижение на паузе")
+	if k=="Fly" and on and Flight.wings then
+		setStatus("Элитры. Выбери ракету и нажми «Ракета ↑» после раскрытия")
+	elseif k=="Fly" and on and Flight.localMode then
+		setStatus("Локальный полёт. Для подъёма с ракетой надень элитры и включи заново")
 	else
 		setStatus(k .. (on and ": ВКЛ" or ": ВЫКЛ"))
 	end
@@ -2830,6 +3024,7 @@ track(RunService.Heartbeat:Connect(function(dt)
 	end
 	local now = os.clock()
 	local world = c.world
+	Gaze.guard(c)
 	updateThreats(c, now)
 
 	-- сканер (X-ray, майн, хорус)
@@ -2865,13 +3060,13 @@ track(RunService.Heartbeat:Connect(function(dt)
 		Chorus.rtp(c,now)
 		return
 	end
-	if (State.Sell or State.Chorus) and Seller.phase == "idle" and not Craft.running and not menuIsOpen()
+	if not Flight.wings and (State.Sell or State.Chorus) and Seller.phase == "idle" and not Craft.running and not menuIsOpen()
 		and not c.frozen and not c.uiBlocked and not (ui and ui.screen) and now - lastSellCheck >= 1 then
 		lastSellCheck = now
 		sellCheck(now)
 	end
 
-	if State.Fly and Flight.localMode then return end
+	if State.Fly and (Flight.localMode or Flight.wings) then return end
 	local active = State.Mine or State.Chorus
 	if not active and not State.Craft then
 		if Brain.fleeing then
@@ -3045,7 +3240,7 @@ local function buildGui()
 		return b
 	end
 	local title = label(0,28,Color3.fromRGB(230,230,235))
-	title.Text = "Алмазы v4  ·  тяни за заголовок"
+	title.Text = "Алмазы v5  ·  тяни за заголовок"
 	title.Active = true
 	local function makeButton(i,text,color)
 		local b = Instance.new("TextButton")
