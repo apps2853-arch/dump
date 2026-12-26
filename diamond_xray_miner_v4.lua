@@ -1,6 +1,7 @@
 --!nocheck
 --[[
-	LUCID • Miner v19 Premium | Luau | исходник diamond_xray_miner_v6.lua
+	LUCID • Miner v21 Premium | Luau | исходник diamond_xray_miner_v4.lua (v19, 20967add)
+	Auto Totem, Визуалы и обзор F5. Настройки эффектов изначально выключены.
 	Авто-майн и авто-незерит продолжают тоннель на текущей высоте без разворотов по таймеру.
 	Если нет безопасной клетки, работа приостанавливается. Учитываются только загруженные блоки.
 	Карта X/Z показывает последние точки сессии, счётчик добычи использует прирост инвентаря.
@@ -24,6 +25,9 @@ local UserInputService = game:GetService("UserInputService")
 -- Конфиг
 ---------------------------------------------------------------------------
 local CONFIG = {
+	-- Dump_121052588875852 / Client.Controller, Sky, Look, Renderer, Backends.Parts
+	Scene = {back=2,front=3,distance=4,attribute="camera_distance",section=16,
+		world="MCWorld",dome="MCSky",bodies="MCCelestial"},
 	Radius = 24, -- блоков, радиус подсветки и поиска руды
 	MaxMarkers = 200,
 	-- Dump_121052588875852, World.BlockRegistry.txt. Names resolved by tryId at startup.
@@ -381,7 +385,7 @@ end
 ---------------------------------------------------------------------------
 -- Состояние, ввод, интерфейс
 ---------------------------------------------------------------------------
-local State = { Xray = false, Mine = false, Sell = true, AntiDie = false, Eat = false, Craft = false, Chorus = false, Netherite = false, Fly = false, Path = CONFIG.ShowPath, StorageESP=false, ESPTracers=false, ESPChest=true, ESPBarrel=true, ESPEnderChest=true, KillAura=false, SilentAim=true, AuraFast=true, PlayerESP=false, PlayerNames=true, PlayerBoxes=true }
+local State = { Xray = false, Mine = false, Sell = true, AntiDie = false, AutoTotem=false, ShaderSky=false, RiverMist=false, WorldFX=false, WallView=false, Eat = false, Craft = false, Chorus = false, Netherite = false, Fly = false, Path = CONFIG.ShowPath, StorageESP=false, ESPTracers=false, ESPChest=true, ESPBarrel=true, ESPEnderChest=true, KillAura=false, SilentAim=true, AuraFast=true, PlayerESP=false, PlayerNames=true, PlayerBoxes=true }
 local connections = {}
 local destroyed = false
 local gui, statusLabel, buttons = nil, nil, {}
@@ -4205,14 +4209,14 @@ function Rescue.restock(c,now)
 	if hand and (type(hand)~="table" or hand.count~=0) then return false end
 	for i=9,44 do
 		if not isTotem(slots[i]) then continue end
-		if not Rescue.ready(c) then return false end
+		if not (State.AntiDie or State.AutoTotem) or not Rescue.canAct(c) then return false end
 		Rescue.nextSwap=now+.45
 		local ok=pcall(InventoryClient.click,InventoryClient,i,cfg.swapButton,cfg.swapType)
-		if ok and isTotem(InventoryClient.slots[cfg.offhand]) then
-			setStatus("Anti Die · тотем в левой руке")
+		if ok and type(InventoryClient.slots)=="table" and isTotem(InventoryClient.slots[cfg.offhand]) then
+			setStatus("Auto Totem · тотем в левой руке")
 		else
 			Rescue.nextSwap=now+1.5
-			setStatus("Anti Die · замена тотема не подтверждена")
+			setStatus("Auto Totem · замена не подтверждена")
 		end
 		return true
 	end
@@ -4380,6 +4384,7 @@ do
 	local Names=req(Client,"NameTags")
 	local Model=req(Client,"PlayerModel")
 	local Attributes=req(Shared,"Survival","PlayerAttributeList")
+	PlayerTools.cameraAttributes=Attributes
 	local Bus=req(Client,"Ext","Bus")
 	local function validNumber(v) return type(v)=="number" and v==v and math.abs(v)<math.huge end
 	function P.available()
@@ -4812,6 +4817,381 @@ do
 	end
 end
 
+-- Dump_121052588875852, Client.Controller.frame, Renderer._chunkFolder,
+-- Backends.Parts.build, Look.apply and Sky.start. All changes are local.
+local Visuals={theme=1,light=UserInputService.TouchEnabled==true,live={},keys={"WallView","ShaderSky","RiverMist","WorldFX"}}
+do
+	local V=Visuals
+	local rgb,v3=Color3.fromRGB,Vector3.new
+	local lighting=game:GetService("Lighting")
+	local attr=PlayerTools.cameraAttributes
+	local cfg=CONFIG.Scene
+	V.themes={
+		{name="Рассвет",top=rgb(43,79,148),mid=rgb(120,176,224),low=rgb(247,190,183),haze=rgb(255,230,193),dust=rgb(255,204,117),mist=rgb(195,218,228),tint=rgb(255,248,241)},
+		{name="Полярная ночь",top=rgb(9,15,53),mid=rgb(42,65,123),low=rgb(86,172,184),haze=rgb(185,202,241),dust=rgb(116,252,238),mist=rgb(129,161,197),tint=rgb(232,246,255)},
+		{name="Закат",top=rgb(40,28,95),mid=rgb(124,92,181),low=rgb(249,125,155),haze=rgb(255,196,144),dust=rgb(255,156,190),mist=rgb(218,175,207),tint=rgb(255,236,242)}
+	}
+	local function make(kind,parent,props)
+		local obj=Instance.new(kind)
+		for k,value in props do obj[k]=value end
+		obj.Parent=parent
+		return obj
+	end
+	local function plane(parent,name,size)
+		return make("Part",parent,{Name=name,Anchored=true,CanCollide=false,CanTouch=false,CanQuery=false,
+			CastShadow=false,Transparency=1,Size=size})
+	end
+	-- Keep the latest value supplied by the game. A later external write always wins at teardown.
+	local function set(s,o,key,value)
+		local row=s.changed[o]
+		if not row then row={} s.changed[o]=row end
+		local item=row[key]
+		local before=o[key]
+		if not item then item={old=before} row[key]=item
+		elseif before~=item.last then item.old=before end
+		if before~=value then o[key]=value end
+		item.last=o[key]
+		item.tick=s.tick
+	end
+	local function revert(o,key,item)
+		if o[key]==item.last then o[key]=item.old end
+	end
+	local function restore(s,all)
+		for o,row in s.changed do
+			for key,item in row do
+				if all or item.tick~=s.tick then
+					pcall(revert,o,key,item)
+					row[key]=nil
+				end
+			end
+			if not next(row) then s.changed[o]=nil end
+		end
+	end
+	function V.drop(k)
+		local s=V.live[k]
+		if not s then return end
+		V.live[k]=nil
+		restore(s,true)
+		if s.root then pcall(s.root.Destroy,s.root) end
+		for _,obj in s.effects do pcall(obj.Destroy,obj) end
+	end
+	function V.reset()
+		for _,k in V.keys do V.drop(k) end
+	end
+	function V.restyle()
+		for _,k in {"ShaderSky","RiverMist","WorldFX"} do V.drop(k) end
+	end
+	local function root(s,k)
+		s.root=Instance.new("Folder")
+		s.root.Name="LUCID_"..k
+		s.root.Parent=s.cam
+		return s.root
+	end
+	local function disk(parent,x,y,w,h,color,alpha)
+		local d=make("Frame",parent,{AnchorPoint=Vector2.new(.5,.5),Position=UDim2.fromOffset(x,y),
+			Size=UDim2.fromOffset(w,h),BackgroundColor3=color,BackgroundTransparency=alpha,BorderSizePixel=0})
+		make("UICorner",d,{CornerRadius=UDim.new(1,0)})
+		return d
+	end
+	local function gradient(p,colors)
+		local t={}
+		for i,stop in colors do t[i]=ColorSequenceKeypoint.new(stop[1],stop[2]) end
+		make("UIGradient",p,{Rotation=90,Color=ColorSequence.new(t)})
+	end
+	-- Six camera-centred faces. Equal edge stops keep the horizon continuous during a turn.
+	local function sky(s,p)
+		local group=root(s,"Sky")
+		local rng=Random.new(7021)
+		local night=V.theme==2
+		local white=rgb(255,255,255)
+		local r=960
+		s.faces,s.clouds,s.twinkle,s.veils={},{},{},{}
+		for i,dir in {v3(0,0,-1),v3(1,0,0),v3(0,0,1),v3(-1,0,0),v3(0,1,0),v3(0,-1,0)} do
+			local part=plane(group,"Horizon"..i,v3(2*r+.12,2*r+.12,.05))
+			local up=i<=4 and v3(0,1,0) or v3(0,0,1)
+			s.faces[i]={part=part,cf=CFrame.lookAt(dir*r,v3(0,0,0),up)}
+			local surface=make("SurfaceGui",part,{Face=Enum.NormalId.Front,LightInfluence=0,AlwaysOnTop=false,
+				SizingMode=Enum.SurfaceGuiSizingMode.FixedSize,CanvasSize=Vector2.new(1024,1024),MaxDistance=5000})
+			local bg=make("Frame",surface,{Size=UDim2.new(1,0,1,0),BorderSizePixel=0,ClipsDescendants=true,
+				BackgroundColor3=i==5 and p.top or i==6 and p.haze or white})
+			if i<=4 then
+				gradient(bg,{{0,p.top},{.08,p.top},{.31,p.mid},{.442,p.low},{.503,p.haze},{1,p.haze}})
+			end
+			if i==6 then continue end
+			for j=1,(V.light and 14 or night and 68 or 32) do
+				local x,y=rng:NextInteger(9,1015),rng:NextInteger(9,i==5 and 1015 or 344)
+				local size=rng:NextNumber(1.05,2.7)
+				local a=rng:NextNumber(.16,.62)+(V.theme==1 and .3 or 0)
+				local star=disk(bg,x,y,size,size,white,a)
+				if j%8==0 then
+					disk(bg,x,y,1,9,white,.82) disk(bg,x,y,9,1,white,.82)
+					table.insert(s.twinkle,{d=star,a=a,t=x*.013})
+				end
+			end
+			if i==5 then continue end
+			if night and (i==1 or i==3) then
+				-- Vertical translucent curtains with a curved lower edge and independently drifting folds.
+				local n=V.light and 24 or 56
+				local key=NumberSequenceKeypoint.new
+				local fade=NumberSequence.new({key(0,1),key(.46,.93),key(.8,.57),key(.94,.21),key(1,1)})
+				for j=1,n do
+					local u=(j-.5)/n
+					local x=64+896*u
+					local h=145+60*math.sin(5*u+i)
+					local phase=9*u+i
+					local tail=make("Frame",bg,{AnchorPoint=Vector2.new(.5,1),Position=UDim2.fromOffset(x,306),
+						BorderSizePixel=0,Size=UDim2.fromOffset(896/n+1,h),BackgroundColor3=white,BackgroundTransparency=1})
+					local tint=make("UIGradient",tail,{Rotation=90,Transparency=fade})
+					tint.Color=ColorSequence.new(rgb(166,112,255),rgb(76,255,203))
+					table.insert(s.veils,{d=tail,x=x,t=phase,edge=math.sin(math.pi*u)^2})
+				end
+			end
+			if i==1 then
+				local x,y=640,night and 249 or 401
+				local glow=night and rgb(185,233,255) or p.haze
+				for j=18,1,-1 do
+					local width=63+j*j*.94
+					disk(bg,x,y,width,width,glow,.965-j*.0006)
+				end
+				disk(bg,x,y,64,64,night and rgb(229,247,255) or rgb(255,252,224),0)
+				if night then
+					for _,m in {{-14,-10,11},{9,15,13},{16,-12,6},{-10,9,5}} do
+						disk(bg,x+m[1],y+m[2],m[3],m[3],p.mid,.88)
+					end
+				end
+			end
+			for j=1,(V.light and 3 or 6) do
+				local x,y=rng:NextInteger(187,837),rng:NextInteger(321,476)
+				local w=rng:NextInteger(90,235)
+				local strand=disk(bg,x,y,w,rng:NextInteger(3,10),p.haze,.82)
+				strand.Rotation=rng:NextNumber(-3,3)
+				local key=NumberSequenceKeypoint.new
+				make("UIGradient",strand,{Transparency=NumberSequence.new({
+					key(0,1),key(.34,.08),key(.58,.14),key(1,1)})})
+				disk(strand,w*.43,-4,w*.59,5,p.haze,.88)
+				disk(strand,w*.61,11,w*.82,3,p.haze,.91)
+				table.insert(s.clouds,{d=strand,x=x,y=y,t=i*2+j*.37})
+			end
+		end
+		s.effects[1]=make("ColorCorrectionEffect",s.cam,{Name="LucidLight",TintColor=p.tint,Contrast=.045,Saturation=.08})
+		s.effects[2]=make("BloomEffect",s.cam,{Name="LucidBloom",Intensity=.13,Size=22,Threshold=1.15})
+	end
+	function V.ShaderSky(s,c,now,p)
+		if not s.root then sky(s,p) end
+		local pos=s.cam.CFrame.Position
+		for _,f in s.faces do f.part.CFrame=f.cf+pos end
+		if now<(s.next or 0) then return end
+		s.next=now+(V.light and .10 or .05)
+		local dome=s.cam:FindFirstChild(cfg.dome)
+		if dome and (dome~=s.dome or now>=(s.rescan or 0)) then
+			s.dome=dome s.rescan=now+.65
+			for _,obj in dome:GetChildren() do
+				if obj:IsA("BasePart") then set(s,obj,"LocalTransparencyModifier",1) end
+			end
+		end
+		local bodies=s.cam:FindFirstChild(cfg.bodies)
+		if bodies and bodies:IsA("Folder") then set(s,bodies,"Parent",nil) end
+		for _,q in s.veils do
+			local fold=math.sin(q.t+now*.17)
+			local ripple=math.sin(2.4*q.t-now*.29)
+			q.d.Position=UDim2.fromOffset(q.x,296+41*fold+13*ripple)
+			q.d.BackgroundTransparency=1-q.edge*(.36+.13*ripple+.07*fold)
+		end
+		for _,q in s.clouds do q.d.Position=UDim2.fromOffset(q.x+48*math.sin(now*.047+q.t),q.y) end
+		for _,q in s.twinkle do q.d.BackgroundTransparency=math.clamp(q.a+.16*math.sin(now*1.65+q.t),0,1) end
+	end
+	local function curve(a,b,c,d)
+		local k=NumberSequenceKeypoint.new
+		return NumberSequence.new({k(0,a),k(.23,b),k(.72,c),k(1,d)})
+	end
+	local function layer(part,props)
+		local e=make("ParticleEmitter",part,props)
+		e:Emit(math.ceil(e.Rate*1.5))
+	end
+	function V.WorldFX(s,c,now,p)
+		if not s.root then
+			s.field=plane(root(s,"Motes"),"Fireflies",v3(56,19,56))
+			s.field.Position=v3(c.sim.x,c.sim.y+2,c.sim.z)*STUDS
+			local rate=V.light and 5 or 12
+			layer(s.field,{Texture="rbxasset://textures/particles/sparkles_main.dds",Rate=rate,
+				Color=ColorSequence.new(rgb(255,250,231),p.dust),LightEmission=.86,LightInfluence=0,
+				Speed=NumberRange.new(.32,1.3),Lifetime=NumberRange.new(4,8),SpreadAngle=Vector2.new(72,72),
+				Rotation=NumberRange.new(-180,180),RotSpeed=NumberRange.new(-27,27),Acceleration=v3(.09,.06,.02),
+				Size=curve(.04,.44,.28,0),Transparency=curve(1,.08,.42,1)})
+			layer(s.field,{Texture="rbxasset://textures/particles/smoke_main.dds",Rate=rate*1.6,
+				Color=ColorSequence.new(p.dust,rgb(255,250,239)),LightEmission=1,LightInfluence=0,
+				Speed=NumberRange.new(.23,.72),Lifetime=NumberRange.new(5,9),SpreadAngle=Vector2.new(95,95),
+				Size=curve(.01,.17,.1,0),Transparency=curve(1,.22,.33,1),Acceleration=v3(.07,.04,-.05)})
+		end
+		s.field.Position=v3(c.sim.x,c.sim.y+2,c.sim.z)*STUDS
+	end
+	function V.RiverMist(s,c,now,p)
+		if not s.root then
+			root(s,"Mist")
+			s.banks={}
+			for i=1,2 do
+				local span=i==1 and 54 or 98
+				local field=plane(s.root,"Bank"..i,v3(span,.3,span))
+				s.banks[i]=field
+				field.Position=v3(c.sim.x,c.sim.y+.22*i,c.sim.z)*STUDS
+				layer(field,{Texture="rbxasset://textures/particles/smoke_main.dds",Rate=(V.light and 2 or 4)/i,
+					Speed=NumberRange.new(.04,.11),Lifetime=NumberRange.new(8,13),LightInfluence=.25,LightEmission=.07,
+					Color=ColorSequence.new(p.mist,rgb(241,245,249)),Acceleration=v3(.11,.009,.038),
+					Rotation=NumberRange.new(-9,9),RotSpeed=NumberRange.new(-1.3,1.3),
+					Size=curve(3*i,8*i,11*i,15*i),Squash=NumberSequence.new(.69),
+					Transparency=curve(1,.89,.94,1)})
+			end
+		end
+		for i,field in s.banks do field.Position=v3(c.sim.x,c.sim.y+.22*i,c.sim.z)*STUDS end
+		local function native(key)
+			local record=s.changed[lighting] and s.changed[lighting][key]
+			if record and lighting[key]==record.last then return record.old end
+			return lighting[key]
+		end
+		local far=native("FogEnd")
+		if far>STUDS*10 then
+			set(s,lighting,"FogColor",p.mist)
+			set(s,lighting,"FogStart",math.min(far*.18,STUDS*7))
+			set(s,lighting,"FogEnd",math.min(far,STUDS*56))
+		else
+			restore(s,true)
+		end
+	end
+	-- CanQuery is false on the terrain. Test a short padded segment in each part's local axes.
+	local function slab(x,d,w,lo,hi)
+		if math.abs(d)<1e-6 then
+			if math.abs(x)>w then return 1,0 end
+			return lo,hi
+		end
+		local a,b=(-w-x)/d,(w-x)/d
+		return math.max(lo,math.min(a,b)),math.min(hi,math.max(a,b))
+	end
+	local function intersects(part,origin,delta)
+		local cf=part.CFrame
+		local a,d=cf:PointToObjectSpace(origin),cf:VectorToObjectSpace(delta)
+		local h=part.Size*.5
+		local lo,hi=slab(a.X,d.X,h.X+.73,0,1)
+		if lo>hi then return false end
+		lo,hi=slab(a.Y,d.Y,h.Y+.73,lo,hi)
+		if lo>hi then return false end
+		lo,hi=slab(a.Z,d.Z,h.Z+.73,lo,hi)
+		return lo<=hi
+	end
+	local function nearby(s,world,eye,r,now)
+		-- Parts mode parents P<sectionY> directly to MCWorld, mesh mode uses <cx>,<cz>.
+		local size=cfg.section*STUDS
+		local function within(x,z)
+			return math.abs((x+.5)*size-eye.X)<=r+size*.5 and math.abs((z+.5)*size-eye.Z)<=r+size*.5
+		end
+		local parts={}
+		local function add(obj)
+			if not obj:IsA("BasePart") then return end
+			local p,h=obj.Position,obj.Size*.5
+			if math.abs(p.Y-eye.Y)<=r+h.Y and math.abs(p.X-eye.X)<=r+h.X and math.abs(p.Z-eye.Z)<=r+h.Z then
+				parts[#parts+1]=obj
+			end
+		end
+		s.centres=s.centres or setmetatable({},{__mode="k"})
+		for _,node in world:GetChildren() do
+			if node:IsA("BasePart") then add(node) continue end
+			if not node:IsA("Folder") then continue end
+			local x,z=node.Name:match("^(-?%d+),(-?%d+)$")
+			if x then
+				if not within(tonumber(x),tonumber(z)) then continue end
+			else
+				local y=tonumber(node.Name:match("^P(-?%d+)$") or "")
+				if not y or math.abs((y+.5)*size-eye.Y)>r+size*.5 then continue end
+				local p=s.centres[node]
+				if not p then
+					local sample=node:FindFirstChildWhichIsA("BasePart",true)
+					if not sample then continue end
+					p=sample.Position
+					s.centres[node]=p
+				end
+				if not within(math.floor(p.X/size),math.floor(p.Z/size)) then continue end
+			end
+			for _,obj in node:GetDescendants() do add(obj) end
+		end
+		s.parts,s.anchor,s.worldRoot,s.refresh=parts,eye,world,now+.36
+	end
+	local function finite(x)
+		return type(x)=="number" and x==x and math.abs(x)<1e8
+	end
+	function V.WallView(s,c,now)
+		if (c.cameraMode~=cfg.back and c.cameraMode~=cfg.front) or c.sleepYaw or c.frozen or c.uiBlocked
+			or State.Fly or not Panel.focused or type(c.eyePos)~="function" then V.drop("WallView") return end
+		local x,y,z=c:eyePos()
+		local dist=c.vehicle and c.vehicle.cameraDistance
+		if not dist and attr and type(attr.value)=="function" and type(attr.of)=="function" then
+			dist=attr.value(attr.of(LP),cfg.attribute,cfg.distance)
+		end
+		dist=dist or cfg.distance
+		if not (finite(x) and finite(y) and finite(z) and finite(dist) and dist>0 and dist<=32) then V.drop("WallView") return end
+		local eye=v3(x,y,z)*STUDS
+		local cf=s.cam.CFrame
+		local look=cf.LookVector
+		local start=eye-look*(dist*STUDS)
+		local old=s.changed[s.cam]
+		if (cf.Position-eye).Magnitude<dist*STUDS-.001 or (old and old.CFrame and old.CFrame.last==cf) then
+			set(s,s.cam,"CFrame",cf+(start-cf.Position))
+		elseif old then s.changed[s.cam]=nil end
+		if now<(s.next or 0) and s.mode==c.cameraMode then return end
+		s.mode=c.cameraMode
+		s.next=now+(V.light and .065 or .033)
+		s.tick+=1
+		if s.changed[s.cam] then s.changed[s.cam].CFrame.tick=s.tick end
+		local world=workspace:FindFirstChild(cfg.world)
+		if world then
+			local reach=math.max(dist,7)*STUDS+STUDS*3
+			if s.worldRoot~=world or now>=s.refresh or (eye-s.anchor).Magnitude>STUDS*2 or s.dist~=dist then
+				nearby(s,world,eye,reach,now)
+				s.dist=dist
+			end
+			local delta=look*((dist+7)*STUDS)
+			for _,part in s.parts do
+				if not part.Parent or not part:IsDescendantOf(world) or not intersects(part,start,delta) then continue end
+				set(s,part,"LocalTransparencyModifier",1)
+				for _,child in part:GetChildren() do
+					if child:IsA("Decal") or child:IsA("Texture") then set(s,child,"Transparency",1)
+					elseif child:IsA("SurfaceGui") then set(s,child,"Enabled",false) end
+				end
+			end
+		end
+		restore(s,false)
+	end
+	local function update(s,c,now,p,k)
+		if k=="RiverMist" then
+			local pos=s.cam.CFrame.Position
+			local cl=clsLive(c.world,math.floor(pos.X/STUDS),math.floor(pos.Y/STUDS),math.floor(pos.Z/STUDS))
+			if band(cl,F_LIQ+F_UNK)~=0 then V.drop(k) return end
+		end
+		V[k](s,c,now,p)
+	end
+	function V.step(now)
+		if not (State.WallView or State.ShaderSky or State.RiverMist or State.WorldFX) then return end
+		local cam,c=workspace.CurrentCamera,ctl
+		if not cam or not ctlValid(c) or LP:GetAttribute("MC_Dead")==true or not (finite(c.sim.x) and finite(c.sim.y) and finite(c.sim.z)) then
+			V.reset() return
+		end
+		local dim=LP:GetAttribute("MC_Dimension")
+		for _,k in V.keys do
+			local s=V.live[k]
+			if s and (not State[k] or s.cam~=cam or s.world~=c.world or s.dim~=dim) then V.drop(k) s=nil end
+			if not State[k] then continue end
+			if k=="WallView" and c.cameraMode~=cfg.back and c.cameraMode~=cfg.front then V.drop(k) continue end
+			if not s then
+				s={cam=cam,world=c.world,dim=dim,changed={},effects={},tick=0}
+				V.live[k]=s
+			end
+			if not Panel.guard(k,update,s,c,now,V.themes[V.theme],k) then
+				V.drop(k) State[k]=false
+				Panel.guard("visual switches",Panel.paint)
+				setStatus(k.." · ошибка, отключено")
+			end
+		end
+	end
+end
+
 local function setFlag(k, on)
 	if destroyed then
 		return
@@ -4845,7 +5225,9 @@ local function setFlag(k, on)
 	if k=="Eat" and on and (not OwnData or type(OwnData.get)~="function" or not FoodRules or type(FoodRules.food)~="function") then return setStatus("Auto Eat: API еды недоступен") end
 	if (k=="Eat" and not on) or k=="Fly" or (k=="AntiDie" and not on) then Eat.stop() end
 	if k=="AntiDie" or k=="Fly" then Rescue.reset() Rescue.nextSwap=0 end
+	if k=="AutoTotem" and not State.AntiDie then Rescue.nextSwap=0 end
 	State[k] = on
+	if not on and Visuals.live[k] then Visuals.drop(k) end
 	if k=="KillAura" or k=="SilentAim" then PlayerTools.reset() end
 	if k=="PlayerESP" or k=="PlayerNames" or k=="PlayerBoxes" then PlayerTools.clear() end
 	if k=="Mine" or k=="Netherite" or k=="Chorus" or k=="Fly" then
@@ -4908,6 +5290,7 @@ local function setFlag(k, on)
 end
 
 local function stopAll()
+	Visuals.reset()
 	Buried.reset()
 	Rescue.reset()
 	Eat.stop()
@@ -5054,6 +5437,9 @@ local function farmFrame(dt)
 			Rescue.reset()
 			if swapped then releaseKeys() Progress.reset(c,now) return end
 		else Rescue.reset() end
+	elseif State.AutoTotem and now>=Rescue.nextSwap and not Eat.active
+		and (type(currentHealth)~="number" or currentHealth>0) and Rescue.canAct(c) then
+		if Rescue.restock(c,now) then return end
 	end
 
 	-- Suffocation takes precedence over route, retries, eating and low-HP pause,
@@ -5369,6 +5755,9 @@ local function buildGui()
 			path({2,21,16,7,18,5}) path({5,3,11,4,16,7,20,12,22,18})
 		elseif kind=="Protection" then
 			path({12,2,21,5,20,13,17,18,12,22,7,18,4,13,3,5,12,2})
+		elseif kind=="Visuals" then
+			path({10,2,12,9,19,12,12,14,10,22,8,14,1,12,8,9,10,2})
+			segment(18,2,18,8) segment(15,5,21,5)
 		elseif kind=="World" then
 			oval(10,10,0,360) oval(4.5,10,0,360) segment(2,12,22,12)
 		elseif kind=="Settings" then
@@ -5507,7 +5896,7 @@ local function buildGui()
 	label(main,77,5,108,52,"LUCID",26,bright,false,bold)
 	box(main,189,12,1,356,rule)
 	local pages,tabs,page={},{},nil
-	local titles={Farm="Добыча",Protection="Защита",World="Мир",ESP="Блок ESP",Combat="PvP",ESPColor="Цвет подсветки",Settings="Настройки",Maps="Карты",Unload="Выход",
+	local titles={AutoTotem="Auto Totem",Visuals="Визуалы",WorldFX="Светлячки",RiverMist="Утренний туман",ShaderSky="Shader Sky",WallView="F5 · сквозь стены",Farm="Добыча",Protection="Защита",World="Мир",ESP="Блок ESP",Combat="PvP",ESPColor="Цвет подсветки",Settings="Настройки",Maps="Карты",Unload="Выход",
 		Mine="Авто-майн",Netherite="Авто-незерит",Chorus="Хорус",Craft="Автокрафт",Sell="Автопродажа",Fly="Horizon",Path="Маршрут",Xray="X-Ray",Eat="Автоеда",AntiDie="Anti Die",StorageESP="Подсветка блоков",ESPTracers="Трассеры",ESPChest="Сундуки",ESPBarrel="Бочки",ESPEnderChest="Эндер-сундуки",KillAura="Kill Aura",SilentAim="Silent Aim",AuraFast="Быстрый КД",PlayerESP="Player ESP",PlayerNames="Неймтеги",PlayerBoxes="Боксы"}
 	local heading=label(main,211,4,246,52,"Добыча",25,bright,false,bold)
 	local function selectPage(name)
@@ -5526,20 +5915,20 @@ local function buildGui()
 		p.Position=UDim2.fromOffset(217,60)
 		animate(p,.14,{Position=UDim2.fromOffset(211,60)})
 	end
-	for _,name in {"Farm","Protection","World","ESP","Combat","Settings","Maps","ESPColor","Unload"} do
+	for _,name in {"Farm","Protection","World","ESP","Combat","Visuals","Settings","Maps","ESPColor","Unload"} do
 		local p=box(main,211,60,288,254)
 		p.Name="Page_"..name
 		p.Visible=false
 		pages[name]=p
 	end
-	for i,k in {"Farm","Protection","World","ESP","Combat","Settings","Unload"} do
-		local y=i==7 and 322 or 65+(i-1)*34
-		local bg=button(main,10,y,170,i==7 and 38 or 32,"",rgb(67,57,40),bright,function() selectPage(k) end)
+	for i,k in {"Farm","Protection","World","ESP","Combat","Visuals","Settings","Unload"} do
+		local y=i==8 and 322 or 57+(i-1)*30
+		local bg=button(main,10,y,170,i==8 and 38 or 30,"",rgb(67,57,40),bright,function() selectPage(k) end)
 		bg.Name="Tab_"..k
 		bg.AutoButtonColor=false
-		local strip=box(bg,1,5,3,i==7 and 28 or 22,accent,2)
-		local tint=icon(bg,16,i==7 and 7 or 4,k=="Unload" and "Power" or k,bright)
-		local caption=label(bg,52,0,117,i==7 and 38 or 32,titles[k],16,bright,false,i==7 and bold or medium)
+		local strip=box(bg,1,5,3,i==8 and 28 or 20,accent,2)
+		local tint=icon(bg,16,i==8 and 7 or 3,k=="Unload" and "Power" or k,bright)
+		local caption=label(bg,52,0,117,i==8 and 38 or 30,titles[k],16,bright,false,i==8 and bold or medium)
 		tabs[k]={bg=bg,caption=caption,strip=strip,tint=tint}
 	end
 	box(main,16,318,157,1,rule)
@@ -5592,8 +5981,35 @@ local function buildGui()
 	for i,k in {"Mine","Netherite","Chorus","Sell"} do toggle(farm,k,76+44*(i-1),44) end
 	toggle(pages.Protection,"AntiDie",0,61,"Лава, еда и запасной тотем")
 	toggle(pages.Protection,"Eat",62,61,"При голоде 10/20 и ниже")
-	local vitals=label(pages.Protection,2,139,284,32,"",15,accent)
-	local hand=label(pages.Protection,2,175,284,32,"",15,muted)
+	toggle(pages.Protection,"AutoTotem",124,58,"Только в свободную левую руку")
+	local vitals=label(pages.Protection,2,185,284,32,"",15,accent)
+	local hand=label(pages.Protection,2,214,284,32,"",15,muted)
+	do
+		local p=pages.Visuals
+		local preset,quality
+		local function update()
+			local t=Visuals.themes[Visuals.theme]
+			preset.Text=t.name.."   ›"
+			preset.TextColor3=t.dust
+			quality.Text=Visuals.light and "Лёгкий" or "Детально"
+			Visuals.restyle()
+		end
+		preset=button(p,0,3,169,41,"",sub,accent,function()
+			Visuals.theme=Visuals.theme%#Visuals.themes+1
+			update()
+		end)
+		preset.Name="SkyPalette"
+		quality=button(p,177,3,111,41,"",sub,bright,function()
+			Visuals.light=not Visuals.light
+			update()
+		end)
+		quality.Name="EffectQuality"
+		update()
+		toggle(p,"ShaderSky",52,49)
+		toggle(p,"WorldFX",101,49)
+		toggle(p,"RiverMist",150,49)
+		toggle(p,"WallView",199,49)
+	end
 	toggle(pages.World,"Xray",0,49)
 	toggle(pages.World,"Path",49,49)
 	toggle(pages.World,"Fly",98,49)
@@ -5888,6 +6304,7 @@ end
 destroy = function()
 	if destroyed then return end
 	destroyed = true
+	Visuals.reset()
 	Buried.reset()
 	if Seller.connection then Seller.connection:Disconnect() Seller.connection=nil end
 	Eat.stop()
@@ -5956,9 +6373,10 @@ Panel.guard("world overlay setup",function()
 	StorageESP.overlay=overlay("LucidStorageTracers",997)
 	PlayerTools.overlay=overlay("LucidPlayerESP",996)
 	local name="LUCID.WorldOverlays"
-	RunService:BindToRenderStep(name,Enum.RenderPriority.Camera.Value+2,function()
+	RunService:BindToRenderStep(name,Enum.RenderPriority.Camera.Value+3,function()
 		if destroyed then return end
 		local now=os.clock()
+		if not Panel.guard("scene",Visuals.step,now) then Visuals.reset() end
 		if Render.overlay and now>=(Render.retryAt or 0) then
 			if Render.retryAt then Render.overlay.Enabled=true Render.retryAt=nil end
 			if not Panel.guard("route",paintPath) then
