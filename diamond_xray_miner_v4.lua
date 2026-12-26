@@ -1,6 +1,6 @@
 --!nocheck
 --[[
-	LUCID • Miner v17 Premium | Luau | исходник diamond_xray_miner_v6.lua
+	LUCID • Miner v18 Premium | Luau | исходник diamond_xray_miner_v6.lua
 	Авто-майн и авто-незерит продолжают тоннель на текущей высоте без разворотов по таймеру.
 	Если нет безопасной клетки, работа приостанавливается. Учитываются только загруженные блоки.
 	Карта X/Z показывает последние точки сессии, счётчик добычи использует прирост инвентаря.
@@ -32,7 +32,7 @@ local CONFIG = {
 		colors={ESPChest=Color3.fromRGB(255,185,65),ESPBarrel=Color3.fromRGB(90,220,150),ESPEnderChest=Color3.fromRGB(185,110,255)},
 		hex={ESPChest="#FFB941",ESPBarrel="#5ADC96",ESPEnderChest="#B96EFF"}},
 	PlayerESP = {radius=96,maxMarkers=64,freshness=4,color=Color3.fromRGB(255,215,128)},
-	Aura = {maxReach=6,freshness=1.2,turnRate=900}, -- local limits, not server offsets
+	Aura = {maxReach=6,freshness=1.2,planFreshness=.3,replyWindow=1.5}, -- local limits, not server offsets
 	GravelSettleSec = .35,
 	ScanInterval = 1.0,
 	ScanBudgetMs = 3,
@@ -381,7 +381,7 @@ end
 ---------------------------------------------------------------------------
 -- Состояние, ввод, интерфейс
 ---------------------------------------------------------------------------
-local State = { Xray = false, Mine = false, Sell = true, AntiDie = false, Eat = false, Craft = false, Chorus = false, Netherite = false, Fly = false, Path = CONFIG.ShowPath, StorageESP=false, ESPTracers=false, ESPChest=true, ESPBarrel=true, ESPEnderChest=true, KillAura=false, PlayerESP=false, PlayerNames=true, PlayerBoxes=true }
+local State = { Xray = false, Mine = false, Sell = true, AntiDie = false, Eat = false, Craft = false, Chorus = false, Netherite = false, Fly = false, Path = CONFIG.ShowPath, StorageESP=false, ESPTracers=false, ESPChest=true, ESPBarrel=true, ESPEnderChest=true, KillAura=false, SilentAim=true, PlayerESP=false, PlayerNames=true, PlayerBoxes=true }
 local connections = {}
 local destroyed = false
 local gui, statusLabel, buttons = nil, nil, {}
@@ -4373,11 +4373,12 @@ end
 
 -- Dump_121052588875852: Main.PlayerPoses, Shared.Runtime.PlayerPose,
 -- Ext.HudLink.attackMeter, Shared.Survival.PlayerAttributeList, Title.SmpClient swingLook.
-local PlayerTools={markers={},count=0,note="Выключена",lastSwing=-math.huge,nextSwing=0}
+local PlayerTools={markers={},count=0,note="Выключена",lastSwing=-math.huge,nextSwing=0,lastAckSwing=-math.huge,sent=0,acks=0}
 do
 	local P=PlayerTools
 	local Pose=req(Shared,"Runtime","PlayerPose")
 	local Names=req(Client,"NameTags")
+	local Model=req(Client,"PlayerModel")
 	local Attributes=req(Shared,"Survival","PlayerAttributeList")
 	local Bus=req(Client,"Ext","Bus")
 	local function validNumber(v) return type(v)=="number" and v==v and math.abs(v)<math.huge end
@@ -4459,44 +4460,175 @@ do
 			if t and P.visible(c,ex,ey,ez,dx,dy,dz,t) then return t,px,py,pz end
 		end
 	end
+	function P.eye(c)
+		local s=c.sim
+		local height=type(s.getEyeHeight)=="function" and s:getEyeHeight() or c.eye
+		if not (validNumber(s.x) and validNumber(s.y) and validNumber(s.z) and validNumber(height) and height>0 and height<3) then return end
+		return s.x,s.y+height,s.z
+	end
+	function P.attackBox(c,id,r,now)
+		local b,identity=P.record(c,id,r,now,CONFIG.Aura.freshness)
+		if not b then return end
+		-- Main.PlayerPoses stores the latest received position in tx/ty/tz;
+		-- the visible rig uses interpolated x/y/z. The attack uses the newer sample.
+		if validNumber(r.tx) and validNumber(r.ty) and validNumber(r.tz) then
+			if not world_isLoaded(c.world,floor(r.tx),floor(r.tz)) then return end
+			b=Pose.box(r.tx,r.ty,r.tz,r.flags)
+		end
+		return b,identity
+	end
+	function P.weapon()
+		local stack=InventoryClient:getSelectedStack()
+		local weapon=stack and normId(stack.id)
+		if weapon and (weapon:match("_sword$") or weapon:match("_axe$") or weapon=="mace" or weapon=="trident") then return weapon end
+	end
+	function P.reach(c)
+		if type(Attributes)~="table" or type(Attributes.value)~="function" or type(Attributes.of)~="function" then return end
+		local reach=Attributes.value(Attributes.of(LP),"entity_interaction_range",c.creative and 5 or 3)
+		if validNumber(reach) and reach>0 then return math.min(reach,CONFIG.Aura.maxReach) end
+	end
+	function P.canAct(c)
+		return c and Rescue.canAct(c) and not c.holding and not Eat.active and not Flight.wings
+			and not inter.rightHeld and not (inter.leftHeld and Panel.attackOwner~=inter)
+			and LP:GetAttribute("MC_Using")==nil and LP:GetAttribute("MC_Drawing")~=true and LP:GetAttribute("MC_UseItem")==nil and not c.sim.usingItem
+			and not (validNumber(LP:GetAttribute("MC_Health")) and LP:GetAttribute("MC_Health")<=0)
+			and type(inter.survival.swing)=="function"
+	end
 	function P.phase(c)
 		local s=c.sim
-		if s.flying or s.gliding or s.swimming or c.vehicle or type(s.isInLiquid)~="function" or type(s.onClimbable)~="function" or s:isInLiquid() or s:onClimbable() then return nil,"Нужна земля или падение" end
+		if s.flying or s.gliding or s.swimming or s.pose=="fall_flying" or s.pose=="swimming" or s.pose=="spin_attack" or c.vehicle
+			or type(s.isInLiquid)~="function" or type(s.onClimbable)~="function" or s:isInLiquid() or s:onClimbable() then return nil,"Нужна земля или падение" end
 		if s.onGround==true then return s.sprinting and "groundSprint" or "ground" end
 		if s.onGround==false and validNumber(s.vy) and s.vy<0 and validNumber(s.fallDistance) and s.fallDistance>0 and not s.sprinting and not s.blind then return "critical" end
 		return nil,"Жду падения / земли"
 	end
+	function P.detach()
+		local owner,wrapper,original=P.owner,P.wrapper,P.original
+		P.owner,P.wrapper,P.original=nil,nil,nil
+		P.plan=nil
+		if owner and owner.onTick==wrapper then owner.onTick=original end
+	end
 	function P.reset()
+		P.detach()
 		P.engaged=false
 		P.target=nil
 		P.note=State.KillAura and "Ожидание" or "Выключена"
 		-- Preserve cooldown across toggles and world changes.
 	end
+	function P.listen()
+		local folder=MC:FindFirstChild("Remotes")
+		local fx=folder and folder:FindFirstChild("ExtFx")
+		if fx and fx==P.fx then return end
+		if P.fxConnection then P.fxConnection:Disconnect() P.fxConnection=nil end
+		P.fx=nil
+		if not fx or not fx:IsA("RemoteEvent") then return end
+		P.fx=fx
+		P.fxConnection=track(fx.OnClientEvent:Connect(function(kind,payload)
+			-- Ext.MeleeClient.onSelf: attacked==true resets the game's charge.
+			-- This is server feedback, not proof of damage to a specific player.
+			if not destroyed and State.KillAura and kind=="meleeSelf" and type(payload)=="table" and payload.attacked==true
+				and P.lastSwing>P.lastAckSwing and os.clock()-P.lastSwing<=CONFIG.Aura.replyWindow then
+				P.lastAckSwing=P.lastSwing
+				P.acks+=1
+			end
+		end))
+	end
+	function P.prepare(c,now)
+		local plan=P.plan
+		if destroyed or not State.KillAura or not P.canAct(c) or not plan or plan.world~=c.world or now-plan.at>CONFIG.Aura.planFreshness then return end
+		if type(ControllerClass.others)~="table" then return end
+		local r=ControllerClass.others[plan.id]
+		if r~=plan.record or not P.weapon() then return end
+		local box=P.attackBox(c,plan.id,r,now)
+		local reach=P.reach(c)
+		local ex,ey,ez=P.eye(c)
+		if not (box and reach and ex) then return end
+		local t,x,y,z=P.candidate(c,box,ex,ey,ez,reach)
+		if not t then return end
+		local dx,dy,dz=x-ex,y-ey,z-ez
+		local length=math.sqrt(dx*dx+dy*dy+dz*dz)
+		if length<1e-6 then return end
+		dx,dy,dz=dx/length,dy/length,dz/length
+		local yaw=math.deg(math.atan2(-dx,dz))
+		local pitch=math.deg(-math.atan2(dy,math.max(1e-5,math.sqrt(dx*dx+dz*dz))))
+		if Gaze.risky(dx,dy,dz) then return end
+		return {id=plan.id,record=r,dir=Vector3.new(dx,dy,dz),yaw=yaw,pitch=pitch}
+	end
+	function P.trySwing(c,prepared,now)
+		if not State.KillAura or not P.canAct(c) or not prepared or not P.plan or prepared.id~=P.plan.id then return end
+		local charge,delay=P.meter()
+		local weapon=P.weapon()
+		local remote=P.remote()
+		if not (charge and delay and weapon and remote) then P.note="Жду боевые модули игры" return end
+		local phase,note=P.phase(c)
+		if not phase then P.note=note return end
+		if charge<1 or now<P.nextSwing or now-P.lastSwing<delay then
+			P.note=("КД · %d%%"):format(math.round(charge*100))
+			return
+		end
+		-- Revalidate immediately before using the single normal Pvp swing.
+		if ControllerClass.others[prepared.id]~=prepared.record or not P.attackBox(c,prepared.id,prepared.record,now) then return end
+		P.lastSwing,P.nextSwing=now,now+delay
+		-- SurvivalClient.swing supplies the normal visible swing/animation.
+		-- SmpClient sends PvP("swing", direction); HUD observes "attack".
+		inter.survival:swing()
+		remote:FireServer("swing",prepared.dir)
+		P.sent+=1
+		if type(Bus.emit)=="function" then Bus.emit("attack",nil) end
+		P.note=phase=="critical" and "Удар в падении · отправлен" or (phase=="ground" and weapon:match("_sword$") and "Отправлен удар мечом" or "Отправлен удар")
+	end
+	function P.bind(c)
+		if P.owner==c and c.onTick==P.wrapper then return true end
+		P.detach()
+		local original=c.onTick
+		if type(original)~="function" then return false end
+		local wrapper
+		wrapper=function(owner,...)
+			-- Main.onTick transmits PlayerState on even physics ticks (20 Hz).
+			-- Only these existing packets use the combat orientation; preserve the
+			-- game's position, flags, correction sequence and ordinary tick callback.
+			local prepared
+			if P.owner==owner and P.wrapper==wrapper and type(owner.ticks)=="number" and owner.ticks%2==0 then
+				local ok,result=pcall(P.prepare,owner,os.clock())
+				if ok then prepared=result else P.note="Ошибка подготовки боя" end
+			end
+			if not prepared then return original(owner,...) end
+			local oldYaw,oldPitch=owner.yaw,owner.pitch
+			owner.yaw,owner.pitch=prepared.yaw,prepared.pitch
+			local ok,err=pcall(original,owner,...)
+			-- No yield in the verified Main.onTick callback; restore before
+			-- Controller.frame updates its camera. Do not change body or input.
+			if State.SilentAim or not ok then owner.yaw,owner.pitch=oldYaw,oldPitch end
+			if not ok then error(err,0) end
+			local sent,reason=pcall(P.trySwing,owner,prepared,os.clock())
+			if not sent then P.note="Ошибка отправки" say("Kill Aura:",tostring(reason)) end
+		end
+		P.owner,P.original,P.wrapper=c,original,wrapper
+		c.onTick=wrapper
+		return true
+	end
 	function P.tick(c,dt,now)
 		if not State.KillAura then P.reset() return false end
-		local function idle(note) P.engaged=false P.target=nil P.note=note return false end
-		if not Rescue.canAct(c) or Eat.active or LP:GetAttribute("MC_Using")~=nil or LP:GetAttribute("MC_Drawing")==true or LP:GetAttribute("MC_UseItem")~=nil or c.sim.usingItem then return idle("Ввод занят") end
-		local hp=LP:GetAttribute("MC_Health")
-		if validNumber(hp) and hp<=0 then return idle("Игрок погиб") end
-		local charge,delay=P.meter()
+		local function idle(note) P.reset() P.note=note return false end
+		if not P.canAct(c) then return idle("Ввод занят") end
+		local charge=P.meter()
 		local remote=P.remote()
-		if not (P.available() and remote and charge and type(ControllerClass.others)=="table" and type(Attributes)=="table" and type(Attributes.value)=="function" and type(Attributes.of)=="function") then return idle("Жду боевые модули игры") end
-		local stack=InventoryClient:getSelectedStack()
-		local weapon=stack and normId(stack.id)
-		if not weapon or not (weapon:match("_sword$") or weapon:match("_axe$") or weapon=="mace" or weapon=="trident") then return idle("Выбери меч или оружие") end
-		local reach=Attributes.value(Attributes.of(LP),"entity_interaction_range",c.creative and 5 or 3)
-		if not validNumber(reach) or reach<=0 then return idle("Дальность недоступна") end
-		reach=math.min(reach,CONFIG.Aura.maxReach)
-		local ex,ey,ez=c:eyePos()
-		if not (validNumber(ex) and validNumber(ey) and validNumber(ez)) then return idle("Жду позицию") end
+		if not (P.available() and remote and charge and type(ControllerClass.others)=="table") then return idle("Жду боевые модули игры") end
+		if not P.weapon() then return idle("Выбери меч или оружие") end
+		local reach=P.reach(c)
+		if not reach then return idle("Дальность недоступна") end
+		local ex,ey,ez=P.eye(c)
+		if not ex then return idle("Жду позицию") end
 		local best,distance
 		for id,r in ControllerClass.others do
-			if type(r)~="table" or not validNumber(r.x) or not validNumber(r.y) or not validNumber(r.z) or math.abs(r.x-ex)>reach+1 or math.abs(r.z-ez)>reach+1 or math.abs(r.y-ey)>reach+2 then continue end
-			local b,identity=P.record(c,id,r,now,CONFIG.Aura.freshness)
+			if type(r)~="table" or not validNumber(r.x) or not validNumber(r.y) or not validNumber(r.z) then continue end
+			local x,y,z=r.tx or r.x,r.ty or r.y,r.tz or r.z
+			if not (validNumber(x) and validNumber(y) and validNumber(z)) or math.abs(x-ex)>reach+1 or math.abs(z-ez)>reach+1 or math.abs(y-ey)>reach+2 then continue end
+			local b,identity=P.attackBox(c,id,r,now)
 			if not b then continue end
-			local t,x,y,z=P.candidate(c,b,ex,ey,ez,reach)
+			local t=P.candidate(c,b,ex,ey,ez,reach)
 			if t and (not distance or t<distance or (t==distance and id<best.id)) then
-				best,distance={id=id,record=r,box=b,x=x,y=y,z=z,identity=identity},t
+				best,distance={id=id,record=r,identity=identity},t
 			end
 		end
 		if not best then return idle("Нет доступной цели") end
@@ -4507,28 +4639,17 @@ do
 			Explore.goal=nil
 			Farm.pause()
 		end
+		if not P.bind(c) then return idle("Жду PlayerState") end
+		P.listen()
 		P.engaged,P.target=true,best.id
-		local yaw=math.deg(math.atan2(ex-best.x,best.z-ez))
-		local pitch=math.deg(-math.atan2(best.y-ey,math.max(1e-5,math.sqrt((best.x-ex)^2+(best.z-ez)^2))))
-		if Gaze.blocked(yaw,pitch) then P.note="Опасный взгляд" return true end
-		local step=CONFIG.Aura.turnRate*math.clamp(dt,0,0.05)
-		c.yaw+=math.clamp((yaw-c.yaw+180)%360-180,-step,step)
-		c.pitch=math.clamp(c.pitch+math.clamp(pitch-c.pitch,-step,step),-90,90)
-		local dx,dy,dz=c:look()
-		if not (validNumber(dx) and validNumber(dy) and validNumber(dz)) then P.note="Жду направление" return true end
-		local length=math.sqrt(dx*dx+dy*dy+dz*dz)
-		if length<1e-6 then return true end
-		dx,dy,dz=dx/length,dy/length,dz/length
-		local hit=P.rayBox(best.box,ex,ey,ez,dx,dy,dz,reach)
-		if not hit or not P.visible(c,ex,ey,ez,dx,dy,dz,hit) or Gaze.risky(dx,dy,dz) then P.note="Наведение" return true end
-		local phase,note=P.phase(c)
-		if not phase then P.note=note return true end
-		if charge<1 or now<P.nextSwing or now-P.lastSwing<delay then P.note=("КД · %d%%"):format(math.round(charge*100)) return true end
-		if not Rescue.canAct(c) or ControllerClass.others[best.id]~=best.record or not P.record(c,best.id,best.record,now,CONFIG.Aura.freshness) then return idle("Цель потеряна") end
-		-- Normal client swing has a direction argument, no crit/sweep flag. Server decides result.
-		P.lastSwing,P.nextSwing=now,now+delay
-		remote:FireServer("swing",Vector3.new(dx,dy,dz))
-		P.note=phase=="critical" and "Удар в падении" or (phase=="ground" and weapon:match("_sword$") and "Удар мечом с земли" or "Обычный удар")
+		P.plan={world=c.world,record=best.record,id=best.id,at=now}
+		if now-P.lastSwing>CONFIG.Aura.replyWindow and P.lastAckSwing<P.lastSwing then
+			P.note="Нет ответа сервера · "..P.sent
+		elseif charge<1 or now<P.nextSwing then
+			P.note=("КД · %d%%"):format(math.round(charge*100))
+		elseif now-P.lastSwing>.15 then
+			P.note="Цель · "..P.name(best.id,best.identity)
+		end
 		return true
 	end
 	-- 2D screen-space boxes made from the same world-space player bounds as the game.
@@ -4562,6 +4683,20 @@ do
 	function P.clear()
 		for id,m in P.markers do m.root:Destroy() P.markers[id]=nil end
 		P.count=0
+	end
+	function P.anchor(r,b)
+		local tag=type(Model)=="table" and type(Model.tagOf)=="function" and Model.tagOf(r.rig)
+		if typeof(tag)=="Vector3" or (tag and validNumber(tag.X) and validNumber(tag.Y) and validNumber(tag.Z)) then
+			-- PlayerModel.tagOf returns the displayed rig's tagAt in studs:
+			-- x/z at body center and y at pose height + 0.5.
+			local h=b[5]-b[2]
+			local x,y,z=tag.X/STUDS,tag.Y/STUDS-h-.5,tag.Z/STUDS
+			local dx,dy,dz=x-(b[1]+b[4])*.5,y-b[2],z-(b[3]+b[6])*.5
+			if validNumber(dx) and validNumber(dy) and validNumber(dz) and math.abs(dx)<=2 and math.abs(dy)<=2 and math.abs(dz)<=2 then
+				return {b[1]+dx,b[2]+dy,b[3]+dz,b[4]+dx,b[5]+dy,b[6]+dz},tag
+			end
+		end
+		return b,Vector3.new((b[1]+b[4])*.5,b[5]+.5,(b[3]+b[6])*.5)*STUDS
 	end
 	function P.create(id)
 		local root=Instance.new("Frame")
@@ -4602,7 +4737,10 @@ do
 			local b,identity=P.record(c,id,r,now,CONFIG.PlayerESP.freshness)
 			if not b then continue end
 			local dist=(r.x-c.sim.x)^2+(r.y-c.sim.y)^2+(r.z-c.sim.z)^2
-			if dist<=CONFIG.PlayerESP.radius^2 then table.insert(list,{id=id,box=b,dist=dist,identity=identity}) end
+			if dist<=CONFIG.PlayerESP.radius^2 then
+				local box,anchor=P.anchor(r,b)
+				table.insert(list,{id=id,box=box,anchor=anchor,dist=dist,identity=identity})
+			end
 		end
 		table.sort(list,function(a,b) return a.dist<b.dist end)
 		local keep,count={},0
@@ -4615,11 +4753,11 @@ do
 			m.root.Position=UDim2.fromOffset(l,t)
 			m.root.Size=UDim2.fromOffset(r-l,d-t)
 			m.border.Enabled=State.PlayerBoxes
-			m.name.Visible=State.PlayerNames
-			if State.PlayerNames then
+			local tag=cam:WorldToViewportPoint(p.anchor)
+			m.name.Visible=State.PlayerNames and tag.Z>.08 and tag.X>=0 and tag.X<=cam.ViewportSize.X and tag.Y>=0 and tag.Y<=cam.ViewportSize.Y
+			if m.name.Visible then
 				m.name.Text=P.name(p.id,p.identity).."  ·  "..math.round(math.sqrt(p.dist)).."m"
-				local center=math.clamp((l+r)/2,math.min(84,cam.ViewportSize.X/2),math.max(cam.ViewportSize.X-84,cam.ViewportSize.X/2))
-				m.name.Position=UDim2.fromOffset(center-l,t>=20 and -20 or 0)
+				m.name.Position=UDim2.fromOffset(tag.X-l,tag.Y-t-18)
 			end
 		end
 		for id,m in P.markers do if not keep[id] then m.root:Destroy() P.markers[id]=nil end end
@@ -4661,7 +4799,7 @@ local function setFlag(k, on)
 	if (k=="Eat" and not on) or k=="Fly" or (k=="AntiDie" and not on) then Eat.stop() end
 	if k=="AntiDie" or k=="Fly" then Rescue.reset() Rescue.nextSwap=0 end
 	State[k] = on
-	if k=="KillAura" then PlayerTools.reset() end
+	if k=="KillAura" or k=="SilentAim" then PlayerTools.reset() end
 	if k=="PlayerESP" or k=="PlayerNames" or k=="PlayerBoxes" then PlayerTools.clear() end
 	if k=="Mine" or k=="Netherite" or k=="Chorus" or k=="Fly" then
 		Buried.reset()
@@ -4735,7 +4873,7 @@ local function stopAll()
 	Flight.reset()
 	Craft.status("")
 	for k in State do
-		if StorageCount[k]==nil and k~="ESPTracers" and k~="PlayerNames" and k~="PlayerBoxes" then State[k] = false end
+		if StorageCount[k]==nil and k~="ESPTracers" and k~="PlayerNames" and k~="PlayerBoxes" and k~="SilentAim" then State[k] = false end
 	end
 	Craft.abort = true
 	PlayerTools.reset()
@@ -4795,6 +4933,7 @@ local function farmFrame(dt)
 	if destroyed then
 		return
 	end
+	PlayerTools.plan=nil
 	local c = ensureController()
 	local now=os.clock()
 	Flight.check(c)
@@ -5322,7 +5461,7 @@ local function buildGui()
 	box(main,189,12,1,356,rule)
 	local pages,tabs,page={},{},nil
 	local titles={Farm="Добыча",Protection="Защита",World="Мир",ESP="Блок ESP",Combat="PvP",ESPColor="Цвет подсветки",Settings="Настройки",Maps="Карты",Unload="Выход",
-		Mine="Авто-майн",Netherite="Авто-незерит",Chorus="Хорус",Craft="Автокрафт",Sell="Автопродажа",Fly="Horizon",Path="Маршрут",Xray="X-Ray",Eat="Автоеда",AntiDie="Anti Die",StorageESP="Подсветка блоков",ESPTracers="Трассеры",ESPChest="Сундуки",ESPBarrel="Бочки",ESPEnderChest="Эндер-сундуки",KillAura="Kill Aura",PlayerESP="Player ESP",PlayerNames="Неймтеги",PlayerBoxes="Боксы"}
+		Mine="Авто-майн",Netherite="Авто-незерит",Chorus="Хорус",Craft="Автокрафт",Sell="Автопродажа",Fly="Horizon",Path="Маршрут",Xray="X-Ray",Eat="Автоеда",AntiDie="Anti Die",StorageESP="Подсветка блоков",ESPTracers="Трассеры",ESPChest="Сундуки",ESPBarrel="Бочки",ESPEnderChest="Эндер-сундуки",KillAura="Kill Aura",SilentAim="Silent Aim",PlayerESP="Player ESP",PlayerNames="Неймтеги",PlayerBoxes="Боксы"}
 	local heading=label(main,211,4,246,52,"Добыча",25,bright,false,bold)
 	local function selectPage(name)
 		if page==name then return end
@@ -5414,13 +5553,14 @@ local function buildGui()
 	Flight.button=button(pages.World,0,162,288,45,Flight.actionText or "Скорость ×1",sub,accent,Flight.cycle)
 	Flight.button.Name="FlightSpeed"
 	local combat=pages.Combat
-	toggle(combat,"KillAura",0,46)
-	toggle(combat,"PlayerESP",46,42)
-	toggle(combat,"PlayerNames",88,42)
-	toggle(combat,"PlayerBoxes",130,42)
-	local combatCharge=label(combat,2,182,284,24,"КД  —",14,accent)
-	local combatStatus=label(combat,2,207,284,24,"Выключена",13,muted)
-	local playerCount=label(combat,2,231,284,22,"Игроки  0",12,muted)
+	toggle(combat,"KillAura",0,38)
+	toggle(combat,"SilentAim",38,38)
+	toggle(combat,"PlayerESP",76,38)
+	toggle(combat,"PlayerNames",114,38)
+	toggle(combat,"PlayerBoxes",152,38)
+	local combatCharge=label(combat,2,191,284,21,"КД  —",13,accent)
+	local combatStatus=label(combat,2,212,284,21,"Выключена",13,muted)
+	local playerCount=label(combat,2,233,284,20,"ESP  0  ·  Отпр. 0 / отв. 0",12,muted)
 	local esp=pages.ESP
 	toggle(esp,"StorageESP",0,46)
 	toggle(esp,"ESPTracers",46,42)
@@ -5654,7 +5794,7 @@ local function buildGui()
 			local charge,delay=PlayerTools.meter()
 			combatCharge.Text=charge and ("КД  %d%%   ·   %.2f с"):format(math.round(charge*100),delay) or "КД  —"
 			combatStatus.Text=PlayerTools.note
-			playerCount.Text="Игроки  "..PlayerTools.count
+			playerCount.Text=("ESP %d  ·  Отпр. %d / отв. %d"):format(PlayerTools.count,PlayerTools.sent,PlayerTools.acks)
 		elseif page=="Protection" then
 			local hp=LP:GetAttribute("MC_Health")
 			local food=OwnData and type(OwnData.get)=="function" and OwnData.get("MC_Food")
@@ -5714,6 +5854,7 @@ destroy = function()
 		local index = table.find(ControllerClass.preTick, Flight.input)
 		if index then table.remove(ControllerClass.preTick,index) end
 	end
+	PlayerTools.reset()
 	PlayerTools.clear()
 	if PlayerTools.overlay then PlayerTools.overlay:Destroy() PlayerTools.overlay=nil end
 	StorageESP.clear()
@@ -5748,73 +5889,52 @@ end
 
 genv.__MC_DiamondXray = { destroy = destroy }
 
-Panel.guard("route setup",function()
-	local overlay = Instance.new("ScreenGui")
-	overlay.Name = "LucidRoute"
-	overlay.IgnoreGuiInset = true
-	overlay.ScreenInsets = Enum.ScreenInsets.None
-	overlay.ResetOnSpawn = false
-	overlay.DisplayOrder = 998
-	if attachGui(overlay) then
-		Render.overlay = overlay
-		track(RunService.RenderStepped:Connect(function()
-			if Render.retryAt and os.clock()<Render.retryAt then return end
-			local ok,err=pcall(function()
-				if Render.retryAt then
-					Render.overlay.Enabled=true
-					Render.retryAt=nil
-				end
-				paintPath()
-			end)
-			if not ok then
-				Render.lastCamera=nil
-				for _,line in Render.lines do pcall(function() line.Visible=false end) end
-				Render.used=0
-				Render.retryAt=os.clock()+1
-				-- Do not try to elevate capabilities or access a protected GUI.
-				pcall(function() Render.overlay.Enabled=false end)
-				if not Render.errAt or os.clock()-Render.errAt>5 then Render.errAt=os.clock() say("Ошибка отрисовки пути:",tostring(err)) end
-			end
-		end))
-	else
-		overlay:Destroy()
-		warn("[LUCID] не удалось подключить экран маршрута")
+-- Main binds MCFrame at Camera + 1. Render all overlays after the
+-- game camera and the remote rig/tag transforms have been updated.
+-- WorldToViewportPoint uses the device-safe viewport, not fullscreen None.
+Panel.guard("world overlay setup",function()
+	local function overlay(name,order)
+		local g=Instance.new("ScreenGui")
+		g.Name=name
+		g.IgnoreGuiInset=true
+		g.ScreenInsets=Enum.ScreenInsets.DeviceSafeInsets
+		g.SafeAreaCompatibility=Enum.SafeAreaCompatibility.None
+		g.ResetOnSpawn=false
+		g.DisplayOrder=order
+		if attachGui(g) then return g end
+		g:Destroy()
 	end
-end)
-
-Panel.guard("storage tracer setup",function()
-	local overlay=Instance.new("ScreenGui")
-	overlay.Name="LucidStorageTracers"
-	overlay.IgnoreGuiInset=true
-	overlay.ScreenInsets=Enum.ScreenInsets.None
-	overlay.ResetOnSpawn=false
-	overlay.DisplayOrder=997
-	if not attachGui(overlay) then overlay:Destroy() return end
-	StorageESP.overlay=overlay
-	track(RunService.RenderStepped:Connect(function()
-		if destroyed or os.clock()<(StorageESP.renderRetryAt or 0) then return end
-		local ok=Panel.guard("ESP tracers",StorageESP.paint)
-		if not ok then
-			for _,line in StorageESP.lines do pcall(function() line.Visible=false end) end
-			StorageESP.used=0
-			StorageESP.renderRetryAt=os.clock()+1
+	Render.overlay=overlay("LucidRoute",998)
+	StorageESP.overlay=overlay("LucidStorageTracers",997)
+	PlayerTools.overlay=overlay("LucidPlayerESP",996)
+	local name="LUCID.WorldOverlays"
+	RunService:BindToRenderStep(name,Enum.RenderPriority.Camera.Value+2,function()
+		if destroyed then return end
+		local now=os.clock()
+		if Render.overlay and now>=(Render.retryAt or 0) then
+			if Render.retryAt then Render.overlay.Enabled=true Render.retryAt=nil end
+			if not Panel.guard("route",paintPath) then
+				Render.lastCamera=nil
+				for _,line in Render.lines do line.Visible=false end
+				Render.used=0
+				Render.retryAt=now+1
+				Render.overlay.Enabled=false
+			end
 		end
-	end))
-end)
-
-Panel.guard("player ESP setup",function()
-	local overlay=Instance.new("ScreenGui")
-	overlay.Name="LucidPlayerESP"
-	overlay.IgnoreGuiInset=true
-	overlay.ScreenInsets=Enum.ScreenInsets.None
-	overlay.ResetOnSpawn=false
-	overlay.DisplayOrder=996
-	if not attachGui(overlay) then overlay:Destroy() return end
-	PlayerTools.overlay=overlay
-	track(RunService.RenderStepped:Connect(function()
-		if destroyed or os.clock()<(PlayerTools.retryAt or 0) then return end
-		if not Panel.guard("player ESP",PlayerTools.paint) then PlayerTools.clear() PlayerTools.retryAt=os.clock()+1 end
-	end))
+		if StorageESP.overlay and now>=(StorageESP.renderRetryAt or 0) then
+			if not Panel.guard("ESP tracers",StorageESP.paint) then
+				StorageESP.hideLines()
+				StorageESP.renderRetryAt=now+1
+			end
+		end
+		if PlayerTools.overlay and now>=(PlayerTools.retryAt or 0) then
+			if not Panel.guard("player ESP",PlayerTools.paint) then
+				PlayerTools.clear()
+				PlayerTools.retryAt=now+1
+			end
+		end
+	end)
+	track({Disconnect=function() RunService:UnbindFromRenderStep(name) end})
 end)
 
 if CONFIG.Gui.Enabled then
