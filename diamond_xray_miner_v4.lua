@@ -1,6 +1,6 @@
 --!nocheck
 --[[
-	diamond_xray_miner.lua  v5  -  X-ray алмазов + авто-майн с поиском пути + безопасность + авто-крафт кирки +
+	diamond_xray_miner.lua  v6  -  X-ray алмазов + авто-майн с поиском пути + безопасность + авто-крафт кирки +
 	                               авто-хорус в Энде + авто-продажа (Delta, Luau)
 
 	Что делает:
@@ -15,8 +15,8 @@
 	  Путь        Проецирует на экран линию маршрута и клетки, которые будут сломаны (CONFIG.ShowPath).
 	  Авто-крафт  Нет подходящей кирки: из железа, палок и досок крафтит железную кирку, при необходимости ставит верстак,
 	              крафтит, ломает верстак.
-	  Полёт       В Creative штатный, в Survival с элитрами прыжок и планирование. Ракета расходуется только по кнопке.
-	              Без элитр остаётся локальный режим v4, вертикальное перемещение может откатываться.
+	  Полёт       В Creative штатный, в Survival движение по камере. Сервер может откатывать перемещение.
+	  Авто-незерит Ищет ancient_debris в Незере, требуется алмазная/незеритовая кирка, /sell от 4.
 	  Эндермен    Не вызывает бегство. При активном майне, хорусе, крафте или полёте камера отводится от глаз.
 	  Хорус       В Энде берёт топор, ломает основания растений хоруса, собирает дроп и при пустых сканах запрашивает /rtp.
 	  Авто-продажа Каждый предмет из CONFIG.SellRules продаётся через /sell, когда набралось нужное число
@@ -44,10 +44,13 @@ local CONFIG = {
 	ScanBudgetMs = 3,
 
 	OreNames = { "diamond_ore", "deepslate_diamond_ore" }, -- TextureIds.lua
+	-- Dump_121052588875852: BlockRegistry.txt, SurvivalItems.txt (incorrect_for_iron_tool).
+	Netherite = {names={"ancient_debris"}, item="ancient_debris", tier=4, mineY=15}, -- Y=15: выбранная высота поиска, не измерена
+	NetheriteColor = Color3.fromRGB(255, 140, 50),
 	ChorusNames = { "chorus_plant", "chorus_flower" }, -- chorus_plant есть в TextureIds.lua, chorus_flower резолвится в рантайме
 
 	-- Продажа: предмет и сколько штук набрать перед /sell
-	SellRules = { { item = "diamond", at = 16 }, { item = "chorus_fruit", at = 96 } },
+	SellRules = { { item = "diamond", at = 16 }, { item = "chorus_fruit", at = 96 }, { item = "ancient_debris", at = 4 } },
 	SellCommand = "/sell", -- SmpClient.lua: слэш-команды уходят в SmpRemotes.Chat
 	SellMenuTimeout = 8,
 	SellStepTimeout = 3,
@@ -55,6 +58,7 @@ local CONFIG = {
 	LootRadius = 24, LootStep = 18, -- блоки от растения и секунды на один предмет
 	RtpCommand = "/rtp", RtpCooldown = 35, -- локальная пауза, не измерение сервера
 	FlyBlocksPerSecond = 5, -- базовая скорость локального полёта
+	UseElytra = false, -- обычный полёт по камере по умолчанию
 
 	-- Прицел и копка
 	TurnRate = 540, -- градусов в секунду
@@ -99,7 +103,7 @@ local CONFIG = {
 		StopAll = Enum.KeyCode.F9,
 		Craft = Enum.KeyCode.Home,
 		Chorus = Enum.KeyCode.End,
-		Fly = Enum.KeyCode.F10, FlySpeed = Enum.KeyCode.F11,
+		Fly = Enum.KeyCode.F10, FlySpeed = Enum.KeyCode.F11, Netherite = Enum.KeyCode.F12,
 	},
 	Gui = { Enabled = true, Position = UDim2.new(0, 12, 0.2, 0) },
 	Debug = false,
@@ -257,6 +261,10 @@ if oreCount == 0 then
 	return
 end
 local ChorusSet, chorusCount, chorusMissing = idsOf(CONFIG.ChorusNames)
+local DebrisSet, debrisCount = idsOf(CONFIG.Netherite.names)
+local function inNether()
+	return LP:GetAttribute("MC_Dimension") == (Dims and Dims.NETHER or "minecraft:the_nether")
+end
 local ChorusPlantId = BlockRegistry.tryId("chorus_plant")
 local EndStoneId = BlockRegistry.tryId("end_stone")
 local TableId = BlockRegistry.tryId("crafting_table")
@@ -346,7 +354,7 @@ end
 ---------------------------------------------------------------------------
 -- Состояние, ввод, интерфейс
 ---------------------------------------------------------------------------
-local State = { Xray = false, Mine = false, Sell = false, Craft = false, Chorus = false, Fly = false, Path = CONFIG.ShowPath }
+local State = { Xray = false, Mine = false, Sell = false, Craft = false, Chorus = false, Netherite = false, Fly = false, Path = CONFIG.ShowPath }
 local connections = {}
 local destroyed = false
 local gui, statusLabel, buttons = nil, nil, {}
@@ -398,7 +406,7 @@ end
 
 local function refreshUi()
 	local labels = {
-		Xray = "X-ray", Mine = "Авто-майн", Sell = "Авто-продажа", Craft = "Авто-крафт", Chorus = "Хорус (Энд)", Path = "Путь", Fly = "Полёт",
+		Xray = "X-ray", Mine = "Авто-майн", Sell = "Авто-продажа", Craft = "Авто-крафт", Chorus = "Хорус (Энд)", Netherite = "Авто-незерит", Path = "Путь", Fly = "Полёт",
 	}
 	for k, b in buttons do
 		local on = State[k] == true
@@ -422,6 +430,10 @@ local NEIGH = { { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, -1, 0 }, { 0, 0, 1 
 
 -- WorldView.getBlock: Y вне -64..319 и незагруженный чанк возвращают 0 (воздух). Поэтому всегда проверяем isLoaded.
 local MIN_Y, MAX_Y = -63, 318
+local function updateHeightBounds()
+	-- Dims.lua: Nether minY=0, height=256. Exclude boundary layers as in prior planner.
+	if inNether() then MIN_Y,MAX_Y=1,254 else MIN_Y,MAX_Y=-63,318 end
+end
 local function clsLive(world, x, y, z)
 	if y < MIN_Y or y > MAX_Y or not world_isLoaded(world, x, z) then
 		return F_UNK
@@ -547,7 +559,7 @@ end
 ---------------------------------------------------------------------------
 local Scanner = { serial = 0, found = {}, running = nil, lastStart = -1e9, ready = false }
 
-local function newScan(world, ex, ey, ez, wantOre, wantChorus)
+local function newScan(world, ex, ey, ez, wantOre, wantChorus, wantDebris)
 	local r = CONFIG.Radius
 	local r2 = r * r
 	return coroutine.wrap(function()
@@ -567,6 +579,8 @@ local function newScan(world, ex, ey, ez, wantOre, wantChorus)
 							local id = world:getBlock(x, y, z)
 							if wantOre and OreSet[id] then
 								found[#found + 1] = { x = x, y = y, z = z, d = dx * dx + dy * dy + dz * dz, k = "ore", id = id }
+							elseif wantDebris and DebrisSet[id] then
+								found[#found + 1] = { x = x, y = y, z = z, d = dx * dx + dy * dy + dz * dz, k = "debris", id = id }
 							elseif wantChorus and ChorusSet[id] then
 								found[#found + 1] = { x = x, y = y, z = z, d = dx * dx + dy * dy + dz * dz, k = "chorus", id = id }
 							end
@@ -668,7 +682,7 @@ local function applyMarkers(found)
 	local want = {}
 	local n = 0
 	for _, o in found do
-		if o.k == "ore" or State.Chorus then
+		if o.k == "ore" or (o.k=="chorus" and State.Chorus) or (o.k=="debris" and State.Netherite and inNether()) then
 			n += 1
 			if n > CONFIG.MaxMarkers then
 				break
@@ -686,8 +700,8 @@ local function applyMarkers(found)
 	end
 	for k, o in want do
 		if not Render.markers[k] then
-			local fillC = o.k == "ore" and CONFIG.FillColor or CONFIG.ChorusColor
-			local lineC = o.k == "ore" and CONFIG.LineColor or CONFIG.ChorusColor
+			local fillC = o.k == "ore" and CONFIG.FillColor or (o.k=="debris" and CONFIG.NetheriteColor or CONFIG.ChorusColor)
+			local lineC = o.k == "ore" and CONFIG.LineColor or (o.k=="debris" and CONFIG.NetheriteColor or CONFIG.ChorusColor)
 			local ok, part = pcall(makeMarker, o.x, o.y, o.z, fillC, lineC)
 			if ok then
 				Render.markers[k] = part
@@ -895,14 +909,14 @@ end
 
 function Gaze.guard(c,input)
 	if destroyed or c~=ctl or c.frozen or c.uiBlocked or c.sleepYaw or c.vehicle then return end
-	if not (State.Chorus or State.Mine or State.Fly or State.Craft) then
+	if not (State.Chorus or State.Mine or State.Netherite or State.Fly or State.Craft) then
 		if #Gaze.eyes>0 then table.clear(Gaze.eyes) end
 		return
 	end
 	Gaze.sample(c)
 	if Gaze.avoid(c) then
 		if input then input.pitch,input.yaw=c.pitch,c.yaw end
-		if inter and inter.leftHeld and (State.Chorus or State.Mine) then setAttack(false) end
+		if inter and inter.leftHeld and (State.Chorus or State.Mine or State.Netherite) then setAttack(false) end
 	end
 end
 
@@ -1839,7 +1853,8 @@ end
 local function sellCheck(now)
 	for _, rule in CONFIG.SellRules do
 		local enabled = State.Sell or (State.Chorus and inEnd() and rule.item=="chorus_fruit")
-		if enabled and now >= (Seller.cooldownUntil[rule.item] or 0) and countItem(rule.item) >= rule.at then
+			or (State.Netherite and inNether() and rule.item==CONFIG.Netherite.item)
+		if enabled and (rule.item~=CONFIG.Netherite.item or inNether()) and now >= (Seller.cooldownUntil[rule.item] or 0) and countItem(rule.item) >= rule.at then
 			startSell(rule.item)
 			return true
 		end
@@ -2313,10 +2328,11 @@ local function reachGoal(gx, gy, gz, dist, label)
 	}
 end
 
-local function nextExploreGoal(c)
+local function nextExploreGoal(c, level)
 	local px, py, pz = curCell(c)
-	if py > CONFIG.MineY + 3 then
-		return reachGoal(px, CONFIG.MineY, pz, 1, "спуск на уровень " .. CONFIG.MineY)
+	level=level or CONFIG.MineY
+	if py > level + 3 or (inNether() and py < level-3) then
+		return reachGoal(px, level, pz, 1, "уровень " .. level)
 	end
 	Explore.stage += 1
 	local h = HEADINGS[Explore.heading]
@@ -2336,7 +2352,7 @@ local function dropTarget(blacklistSecs)
 	if Miner.target and blacklistSecs then
 		Miner.blacklist[key3(Miner.target.x, Miner.target.y, Miner.target.z)] = os.clock() + blacklistSecs
 	end
-	Miner.target, Miner.goal, Miner.phase = nil, nil, "go"
+	Miner.target, Miner.goal, Miner.phase, Miner.pickupAt = nil, nil, "go", nil
 	digReset()
 	setAttack(false)
 	Nav.clear()
@@ -2524,9 +2540,12 @@ function Chorus.rtp(c,now)
 end
 
 
+local function targetSet(kind)
+	return kind=="chorus" and ChorusSet or (kind=="debris" and DebrisSet or OreSet)
+end
 local function pickTarget(c, now, kind)
 	for _, o in Scanner.found do
-		if o.k == kind and not listed(Miner.blacklist, o, now) and stillBlock(c,o,kind=="chorus" and ChorusSet or OreSet) then
+		if o.k == kind and not listed(Miner.blacklist, o, now) and stillBlock(c,o,targetSet(kind)) then
 			if kind == "chorus" and EndStoneId and c.world:getBlock(o.x, o.y - 1, o.z) ~= EndStoneId and ChorusPlantId then
 				-- предпочитаем основание растения: оно стоит на эндстоуне; остальные берём, если оснований нет
 				continue
@@ -2536,7 +2555,7 @@ local function pickTarget(c, now, kind)
 	end
 	if kind == "chorus" then
 		for _, o in Scanner.found do
-			if o.k == "chorus" and not listed(Miner.blacklist, o, now) and stillBlock(c,o,kind=="chorus" and ChorusSet or OreSet) then
+			if o.k == "chorus" and not listed(Miner.blacklist, o, now) and stillBlock(c,o,targetSet(kind)) then
 				return o
 			end
 		end
@@ -2546,10 +2565,24 @@ end
 
 -- общая логика "дойти до блока, сломать, подобрать": kind = "ore" | "chorus"
 local function harvestTick(c, dt, now, kind, tool)
-	local set = kind == "ore" and OreSet or ChorusSet
+	local set = targetSet(kind)
+	if Miner.target and Miner.target.k~=kind then dropTarget(nil) end
+	local function beginPickup(t)
+		Miner.phase, Miner.pickupAt = "pickup", nil
+		digReset()
+		setAttack(false)
+		Nav.setGoal({
+			test=function(x,y,z) return x==t.x and y==t.y and z==t.z end,
+			hx=t.x,hy=t.y,hz=t.z,maxNodes=800,tool=tool,label="подбор",
+		})
+	end
 	if Miner.target and not stillBlock(c, Miner.target, set) and Miner.phase ~= "pickup" then
 		if kind=="chorus" and Miner.phase=="break" and world_isLoaded(c.world,Miner.target.x,Miner.target.z) then
 			Chorus.begin(Miner.target,now)
+			return true
+		end
+		if kind=="debris" and Miner.phase=="break" and world_isLoaded(c.world,Miner.target.x,Miner.target.z) then
+			beginPickup(Miner.target)
 			return true
 		end
 		dropTarget(nil) -- блок уже сломан или исчез
@@ -2564,7 +2597,7 @@ local function harvestTick(c, dt, now, kind, tool)
 		Nav.setGoal({
 			test = Miner.goal, hx = o.x, hy = o.y, hz = o.z, tool = tool, label = kind, walkOnly = kind=="chorus",
 		})
-		statusOnce(("цель: %s (%d, %d, %d)"):format(kind == "ore" and "алмазная руда" or "хорус", o.x, o.y, o.z))
+		statusOnce(("цель: %s (%d, %d, %d)"):format(kind == "ore" and "алмазная руда" or (kind=="debris" and "древние обломки" or "хорус"), o.x, o.y, o.z))
 	end
 	local t = Miner.target
 	if Miner.phase == "go" then
@@ -2586,14 +2619,7 @@ local function harvestTick(c, dt, now, kind, tool)
 		if r == "done" then
 			Miner.got += 1
 			if kind=="chorus" then Chorus.begin(t,now) return true end
-			Miner.phase = "pickup"
-			digReset()
-			Nav.setGoal({
-				test = function(x, y, z)
-					return x == t.x and y == t.y and z == t.z
-				end,
-				hx = t.x, hy = t.y, hz = t.z, maxNodes = 800, tool = tool, label = "подбор",
-			})
+			beginPickup(t)
 		elseif r == "unsafe" or r == "stalled" then
 			statusOnce("не могу сломать блок (" .. r .. "), беру другую цель")
 			dropTarget(180)
@@ -2602,6 +2628,11 @@ local function harvestTick(c, dt, now, kind, tool)
 	else
 		-- pickup: заходим в клетку, чтобы подобрать выпавшее
 		local r = navTick(c, dt, now)
+		if r=="arrived" and kind=="debris" then
+			Miner.pickupAt=Miner.pickupAt or now
+			releaseKeys()
+			if now-Miner.pickupAt<1.2 then return true end
+		end
 		if r == "arrived" or r == "failed" or r == "idle" then
 			dropTarget(nil)
 			Miner.blacklist[key3(t.x, t.y, t.z)] = now + 30
@@ -2610,9 +2641,9 @@ local function harvestTick(c, dt, now, kind, tool)
 	end
 end
 
-local function exploreTick(c, dt, now, label)
+local function exploreTick(c, dt, now, level)
 	if not Explore.goal or Nav.goal ~= Explore.goal then
-		Explore.goal = nextExploreGoal(c)
+		Explore.goal = nextExploreGoal(c,level)
 		Nav.setGoal(Explore.goal)
 		statusOnce("поиск руды: " .. (Explore.goal.label or ""))
 	end
@@ -2652,6 +2683,29 @@ local function minerTick(c, dt, now)
 		return
 	end
 	exploreTick(c, dt, now)
+end
+
+local function netheriteTick(c,dt,now)
+	if not inNether() then
+		if Miner.target and Miner.target.k=="debris" then dropTarget(nil) end
+		releaseKeys()
+		statusOnce("Авто-незерит: нужно быть в Незере")
+		return
+	end
+	local _,tier=bestTool("pickaxe")
+	if tier<CONFIG.Netherite.tier then
+		dropTarget(nil)
+		Explore.goal=nil
+		releaseKeys()
+		local owned=pickTierOwned()
+		statusOnce(owned>=CONFIG.Netherite.tier and "Авто-незерит: перенеси алмазную/незеритовую кирку в хотбар" or "Авто-незерит: нужна алмазная или незеритовая кирка")
+		return
+	end
+	if harvestTick(c,dt,now,"debris","pickaxe") then
+		Explore.goal=nil
+	else
+		exploreTick(c,dt,now,CONFIG.Netherite.mineY)
+	end
 end
 
 local function chorusTick(c,dt,now)
@@ -2835,7 +2889,7 @@ function Flight.start(c)
 	end
 	Flight.sim, Flight.oldSpeed, Flight.wasFlying = sim, sim.flyingSpeed, sim.flying
 	Flight.stage, Flight.deadline = 0, os.clock()+1.5
-	Flight.wings=sim.mayfly~=true and sim.hasGlider==true
+	Flight.wings=CONFIG.UseElytra and sim.mayfly~=true and sim.hasGlider==true
 	Flight.localMode = sim.mayfly~=true and not Flight.wings
 	if Flight.wings then
 		Flight.stage,Flight.released,Flight.jumped,Flight.opened=nil,false,false,false
@@ -2846,7 +2900,7 @@ function Flight.start(c)
 		Flight.showAction()
 	elseif Flight.localMode then
 		Flight.stage=nil
-		if State.Chorus or State.Mine then releaseKeys() dropTarget(nil) end
+		if State.Chorus or State.Mine or State.Netherite then releaseKeys() dropTarget(nil) end
 	else
 		sim.flyingSpeed = Flight.speed()
 	end
@@ -2869,8 +2923,12 @@ function Flight.input(c,input)
 		local h=(up and 1 or 0)-(down and 1 or 0)
 		local yaw=math.rad(c.yaw)
 		local sn,cs=math.sin(yaw),math.cos(yaw)
-		local speed=CONFIG.FlyBlocksPerSecond*.05*Flight.speeds[Flight.index]/math.max(1,math.sqrt(f*f+s*s+h*h))
-		c.sim.vx,c.sim.vy,c.sim.vz=(-s*cs-f*sn)*speed,h*speed,(f*cs-s*sn)*speed
+		local pitch=math.rad(c.pitch)
+		local cp,sp=math.cos(pitch),math.sin(pitch)
+		-- Камера задаёт направление вперёд, прыжок/приседание добавляют вертикаль.
+		local vx,vy,vz=-s*cs-f*sn*cp,h-f*sp,f*cs*cp-s*sn
+		local speed=CONFIG.FlyBlocksPerSecond*.05*Flight.speeds[Flight.index]/math.max(1,math.sqrt(vx*vx+vy*vy+vz*vz))
+		c.sim.vx,c.sim.vy,c.sim.vz=vx*speed,vy*speed,vz*speed
 		input.forward,input.strafe,input.jump,input.sneak,input.sprint=0,0,false,false,false
 		Flight.applied=true
 		return
@@ -2918,12 +2976,15 @@ local function setFlag(k, on)
 	if destroyed then
 		return
 	end
-	if on and (k == "Xray" or k == "Mine" or k == "Chorus" or k == "Craft" or k == "Fly") then
+	if on and (k == "Xray" or k == "Mine" or k == "Chorus" or k == "Craft" or k == "Fly" or k == "Netherite") then
 		local c, err = ensureController()
 		if not c then
 			setStatus("нужно быть в мире" .. (err and (" (" .. err .. ")") or ""))
 			return
 		end
+	end
+	if k=="Netherite" and on and debrisCount==0 then
+		return setStatus("Обломки не найдены в BlockRegistry")
 	end
 	if k == "Fly" then
 		if on then
@@ -2941,7 +3002,8 @@ local function setFlag(k, on)
 		else
 			clearMarkers()
 		end
-	elseif k == "Mine" or k == "Chorus" then
+	elseif k == "Mine" or k == "Chorus" or k == "Netherite" then
+		if k=="Netherite" then Scanner.running,Scanner.ready,Scanner.found=nil,false,{} clearMarkers() end
 		if k=="Chorus" then
 			Chorus.reset()
 			Scanner.running,Scanner.ready=nil,false
@@ -2971,7 +3033,7 @@ local function setFlag(k, on)
 	if k=="Fly" and on and Flight.wings then
 		setStatus("Элитры. Выбери ракету и нажми «Ракета ↑» после раскрытия")
 	elseif k=="Fly" and on and Flight.localMode then
-		setStatus("Локальный полёт. Для подъёма с ракетой надень элитры и включи заново")
+		setStatus("Полёт по камере: смотри вверх/вниз и двигайся вперёд. Прыжок/приседание — вертикаль")
 	else
 		setStatus(k .. (on and ": ВКЛ" or ": ВЫКЛ"))
 	end
@@ -2998,7 +3060,7 @@ end
 ---------------------------------------------------------------------------
 -- Главный цикл
 ---------------------------------------------------------------------------
-local lastWorld = nil
+local lastWorld, lastDimension = nil,nil
 local lastSellCheck = 0
 local lastErrAt = 0
 track(RunService.Heartbeat:Connect(function(dt)
@@ -3007,9 +3069,11 @@ track(RunService.Heartbeat:Connect(function(dt)
 	end
 	local c = ensureController()
 	Flight.check(c)
-	if lastWorld and (not c or lastWorld ~= c.world) then
+	local dimension=LP:GetAttribute("MC_Dimension")
+	updateHeightBounds()
+	if lastWorld and (not c or lastWorld ~= c.world or lastDimension~=dimension) then
 		Chorus.reset()
-		if State.Mine or State.Chorus or Craft.running then releaseKeys() end
+		if State.Mine or State.Chorus or State.Netherite or Craft.running then releaseKeys() end
 		Craft.abort = true
 		dropTarget(nil)
 		digReset()
@@ -3017,7 +3081,7 @@ track(RunService.Heartbeat:Connect(function(dt)
 		Scanner.running, Scanner.ready, Scanner.found, Scanner.lastStart = nil, false, {}, -math.huge
 		if State.Craft then Craft.status("Мир сменился, жду инвентарь") end
 	end
-	lastWorld = c and c.world
+	lastWorld,lastDimension = c and c.world,dimension
 	if not c then
 		if Render.route then clearPath() end
 		return
@@ -3028,11 +3092,11 @@ track(RunService.Heartbeat:Connect(function(dt)
 	updateThreats(c, now)
 
 	-- сканер (X-ray, майн, хорус)
-	if State.Xray or State.Mine or State.Chorus then
+	if State.Xray or State.Mine or State.Chorus or (State.Netherite and inNether()) then
 		if Scanner.running == nil and now - Scanner.lastStart >= CONFIG.ScanInterval then
 			Scanner.lastStart = now
 			local ex, ey, ez = c:eyePos()
-			Scanner.running = newScan(world, ex, ey, ez, State.Xray or State.Mine, State.Chorus)
+			Scanner.running = newScan(world, ex, ey, ez, State.Xray or State.Mine, State.Chorus and inEnd(), State.Netherite and inNether())
 		end
 		if Scanner.running then
 			local t0 = os.clock()
@@ -3060,14 +3124,15 @@ track(RunService.Heartbeat:Connect(function(dt)
 		Chorus.rtp(c,now)
 		return
 	end
-	if not Flight.wings and (State.Sell or State.Chorus) and Seller.phase == "idle" and not Craft.running and not menuIsOpen()
+	if not Flight.wings and (State.Sell or State.Chorus or State.Netherite) and Seller.phase == "idle" and not Craft.running and not menuIsOpen()
 		and not c.frozen and not c.uiBlocked and not (ui and ui.screen) and now - lastSellCheck >= 1 then
 		lastSellCheck = now
 		sellCheck(now)
 	end
 
 	if State.Fly and (Flight.localMode or Flight.wings) then return end
-	local active = State.Mine or State.Chorus
+	local active = State.Mine or State.Chorus or (State.Netherite and inNether())
+	if State.Netherite and not inNether() and not State.Mine and not State.Chorus then statusOnce("Авто-незерит: нужно быть в Незере") end
 	if not active and not State.Craft then
 		if Brain.fleeing then
 			Brain.fleeing = false
@@ -3086,8 +3151,8 @@ track(RunService.Heartbeat:Connect(function(dt)
 		end
 	end
 
-	craftCheck(now)
-	if State.Chorus and not Craft.running and (c.uiBlocked or (ui and ui.screen)) then
+	if not (State.Netherite and inNether()) then craftCheck(now) end
+	if (State.Chorus or State.Netherite) and not Craft.running and (c.uiBlocked or (ui and ui.screen)) then
 		releaseKeys()
 		return
 	end
@@ -3122,8 +3187,12 @@ track(RunService.Heartbeat:Connect(function(dt)
 
 	local ok, e = pcall(function()
 		local worked = false
-		if State.Chorus then
+		if State.Chorus and not (State.Netherite and inNether()) then
 			worked = chorusTick(c, dt, now)
+		end
+		if not worked and State.Netherite and inNether() then
+			netheriteTick(c,dt,now)
+			worked=true
 		end
 		if not worked and State.Mine then
 			minerTick(c, dt, now)
@@ -3132,7 +3201,7 @@ track(RunService.Heartbeat:Connect(function(dt)
 	if not ok then
 		Chorus.reset()
 		setStatus("Ошибка задачи: "..tostring(e))
-		State.Mine, State.Chorus = false, false
+		State.Mine, State.Chorus, State.Netherite = false, false, false
 		dropTarget(nil)
 		releaseKeys()
 		refreshUi()
@@ -3159,6 +3228,8 @@ track(UserInputService.InputBegan:Connect(function(input, processed)
 		setFlag("Fly", not State.Fly)
 	elseif kc == hk.FlySpeed then
 		Flight.cycle()
+	elseif kc == hk.Netherite then
+		setFlag("Netherite", not State.Netherite)
 	elseif kc == hk.Chorus then
 		setFlag("Chorus", not State.Chorus)
 	end
@@ -3202,7 +3273,7 @@ local function buildGui()
 
 	local order = { "Xray", "Path", "Mine", "Craft", "Sell", "Chorus", "Fly" }
 	local frame = Instance.new("Frame")
-	frame.Size = UDim2.fromOffset(276, 300)
+	frame.Size = UDim2.fromOffset(276, 339)
 	frame.Position = CONFIG.Gui.Position
 	frame.BackgroundColor3 = Color3.fromRGB(28, 28, 32)
 	frame.BorderSizePixel = 0
@@ -3215,9 +3286,9 @@ local function buildGui()
 	local function fit(x,y)
 		local size = g.AbsoluteSize
 		if size.X < 2 or size.Y < 2 then return end
-		scale.Scale = math.min(1, size.X/276, size.Y/300)
+		scale.Scale = math.min(1, size.X/276, size.Y/339)
 		frame.Position = UDim2.fromOffset(math.clamp(x,0,math.max(0,size.X-276*scale.Scale)),
-			math.clamp(y,0,math.max(0,size.Y-300*scale.Scale)))
+			math.clamp(y,0,math.max(0,size.Y-339*scale.Scale)))
 	end
 	local function resize()
 		local p, s = frame.Position, g.AbsoluteSize
@@ -3240,11 +3311,11 @@ local function buildGui()
 		return b
 	end
 	local title = label(0,28,Color3.fromRGB(230,230,235))
-	title.Text = "Алмазы v5  ·  тяни за заголовок"
+	title.Text = "Алмазы v6  ·  тяни за заголовок"
 	title.Active = true
 	local function makeButton(i,text,color)
 		local b = Instance.new("TextButton")
-		b.Size = UDim2.fromOffset(i==9 and 260 or 127, 34)
+		b.Size = UDim2.fromOffset(i>=9 and 260 or 127, 34)
 		b.Position = UDim2.fromOffset(8+((i-1)%2)*133,28+floor((i-1)/2)*39)
 		b.BackgroundColor3 = color
 		b.TextColor3 = Color3.new(1,1,1)
@@ -3264,10 +3335,13 @@ local function buildGui()
 	end
 	Flight.button = makeButton(8,("Скорость ×%g"):format(Flight.speeds[Flight.index]),Color3.fromRGB(47,94,153))
 	track(Flight.button.Activated:Connect(Flight.cycle))
-	local stop = makeButton(9,"Стоп всё", Color3.fromRGB(170,52,52))
+	local debris = makeButton(9,"Авто-незерит",Color3.fromRGB(60,60,66))
+	buttons.Netherite=debris
+	track(debris.Activated:Connect(function() setFlag("Netherite",not State.Netherite) end))
+	local stop = makeButton(11,"Стоп всё", Color3.fromRGB(170,52,52))
 	track(stop.Activated:Connect(stopAll))
-	Craft.label = label(220,36,Color3.fromRGB(255,201,112))
-	statusLabel = label(256,40,Color3.fromRGB(210,210,220))
+	Craft.label = label(259,36,Color3.fromRGB(255,201,112))
+	statusLabel = label(295,40,Color3.fromRGB(210,210,220))
 	local drag, origin, start
 	track(title.InputBegan:Connect(function(i)
 		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
