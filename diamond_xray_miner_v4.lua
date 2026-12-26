@@ -1,6 +1,7 @@
 --!nocheck
 --[[
-	LUCID • Miner v30 Classic | Luau | основа: v29 Classic
+	LUCID • Miner v31 Classic | Luau | основа: v30 Classic
+	Полные контуры дальних блоков маршрута; Auto Base — прямоугольная выемка с проверкой размеров и безопасного пола.
 	Netherite: резкое наведение на видимую грань, проверка Interaction.pick перед атакой, восстановление после зацикливания.
 	Crystal Aura и Anchor Aura: штатные взаимодействия, подтверждения BlockUpdate/Entities/InvSet; серверное принятие не проверено.
 	Netherite: навигация v20, короткие отрезки, частичные пути к руде, Y=0..25; актуальные визуалы и прочие функции.
@@ -41,6 +42,7 @@ local CONFIG = {
 	Aura = {maxReach=6,freshness=1.2,planFreshness=.3,replyWindow=1.5,fastCharge=.92,syncFreshness=.12,syncAngle=8,syncMove=.45}, -- local settings; fastCharge is not a measured server critical threshold
 	-- ExplosiveAura: local planning bounds and wait limits, not server constants.
 	Explosives = {targetRange=6,targetFollow=3.5,selfDistance=3,maxReach=6,maxCandidates=24,scanInterval=.35,slotDelay=.15,timeout=5,cycleTimeout=45,cooldown=.65,unconfirmedTtl=30},
+	Base = {maxSide=32,maxHeight=12,maxVolume=4096,maxPasses=2,verifyBudget=96,centerTolerance=.28,moveTimeout=6,confirmSec=.2}, -- local planning limits
 	GravelSettleSec = .35,
 	ScanInterval = 1.0,
 	ScanBudgetMs = 3,
@@ -392,7 +394,7 @@ end
 ---------------------------------------------------------------------------
 -- Состояние, ввод, интерфейс
 ---------------------------------------------------------------------------
-local State = { Xray = false, Mine = false, Sell = true, AntiDie = false, AutoTotem=false, ShaderSky=false, RiverMist=false, WorldFX=false, Eat = false, Craft = false, Chorus = false, Netherite = false, Fly = false, Path = CONFIG.ShowPath, StorageESP=false, ESPTracers=false, ESPChest=true, ESPBarrel=true, ESPEnderChest=true, KillAura=false, SilentAim=true, AuraFast=true, CrystalAura=false, AnchorAura=false, PlayerESP=false, PlayerNames=true, PlayerBoxes=true }
+local State = { Xray = false, Mine = false, Sell = true, AntiDie = false, AutoTotem=false, ShaderSky=false, RiverMist=false, WorldFX=false, Eat = false, Craft = false, Chorus = false, Netherite = false, AutoBase=false, Fly = false, Path = CONFIG.ShowPath, StorageESP=false, ESPTracers=false, ESPChest=true, ESPBarrel=true, ESPEnderChest=true, KillAura=false, SilentAim=true, AuraFast=true, CrystalAura=false, AnchorAura=false, PlayerESP=false, PlayerNames=true, PlayerBoxes=true }
 local connections = {}
 local destroyed = false
 local gui, statusLabel, buttons = nil, nil, {}
@@ -446,7 +448,7 @@ end
 track(UserInputService.WindowFocusReleased:Connect(function()
 	Panel.focused=false
 	if State.Eat or State.AntiDie then key("key.use",false) end
-	if State.Mine or State.Netherite or State.Chorus or State.Craft or State.AntiDie then releaseKeys() end
+	if State.Mine or State.Netherite or State.Chorus or State.AutoBase or State.Craft or State.AntiDie then releaseKeys() end
 end))
 track(UserInputService.WindowFocused:Connect(function() Panel.focused=true end))
 
@@ -987,29 +989,32 @@ local function drawPath(path, from, sx, sy, sz, goal)
 		return Vector3.new(x + 0.5, y + 0.18, z + 0.5) * STUDS
 	end
 	local prev = center(sx,sy,sz)
-	local boxes = 0
+	local vertices,edges,boxes={},{},{}
+	local function vertex(x,y,z)
+		local k=key3(x,y,z)
+		if not vertices[k] then vertices[k]=Vector3.new(x,y,z)*STUDS end
+		return vertices[k],k
+	end
 	for i = from, math.min(#path, from + 120) do
 		local n = path[i]
 		local nextPoint = center(n.x, n.y, n.z)
 		table.insert(segments, {prev, nextPoint, CONFIG.PathColor, 4})
 		prev = nextPoint
 		for _, b in n.breaks or {} do
-			local p = Vector3.new(b[1], b[2], b[3]) * STUDS
-			-- Ближние блоки рисуем рёбрами, дальние отмечаем короткой чертой.
-			if boxes < 12 then
-				local corners = {}
-				for j = 0, 7 do
-					corners[j] = p + Vector3.new(j%2, floor(j/2)%2, floor(j/4)) * STUDS
-					for _, bit in {1,2,4} do
-						if band(j, bit) ~= 0 then
-							table.insert(segments, {corners[j-bit], corners[j], CONFIG.BreakColor, 2})
-						end
+			local key=key3(b[1],b[2],b[3])
+			if boxes[key] then continue end
+			boxes[key]=true
+			local corners,keys={},{}
+			for j=0,7 do
+				corners[j],keys[j]=vertex(b[1]+j%2,b[2]+floor(j/2)%2,b[3]+floor(j/4))
+				for _,bit in {1,2,4} do
+					if band(j,bit)==0 then continue end
+					local k=keys[j-bit]..":"..bit
+					if not edges[k] then
+						edges[k]=true
+						table.insert(segments,{corners[j-bit],corners[j],CONFIG.BreakColor,2})
 					end
 				end
-				boxes += 1
-			else
-				local q = p + Vector3.new(0.5,0.5,0.5) * STUDS
-				table.insert(segments, {q, q + Vector3.new(0,0.3,0)*STUDS, CONFIG.BreakColor, 3})
 			end
 		end
 	end
@@ -1031,13 +1036,24 @@ local function paintPath()
 		return
 	end
 	local used, near = 0, 0.08
+	local projected={}
+	local function project(p)
+		local v=projected[p]
+		if not v then
+			local depth=-cf:PointToObjectSpace(p).Z
+			v={depth=depth,point=depth>=near and cam:WorldToViewportPoint(p) or nil}
+			projected[p]=v
+		end
+		return v.depth,v.point
+	end
 	for _, seg in Render.segments do
 		local a,b = seg[1],seg[2]
-		local za,zb = -cf:PointToObjectSpace(a).Z, -cf:PointToObjectSpace(b).Z
+		local za,pa=project(a)
+		local zb,pb=project(b)
 		if za < near and zb < near then continue end
-		if za < near then a = a:Lerp(b, (near-za)/(zb-za))
-		elseif zb < near then b = b:Lerp(a, (near-zb)/(za-zb)) end
-		local pa,pb = cam:WorldToViewportPoint(a),cam:WorldToViewportPoint(b)
+		if za < near then pa=cam:WorldToViewportPoint(a:Lerp(b,(near-za)/(zb-za)))
+		elseif zb < near then pb=cam:WorldToViewportPoint(b:Lerp(a,(near-zb)/(za-zb))) end
+		if not (pa and pb and math.abs(pa.X)<math.huge and math.abs(pa.Y)<math.huge and math.abs(pb.X)<math.huge and math.abs(pb.Y)<math.huge) then continue end
 		local x,y,dx,dy = clipLine(pa,pb,size.X,size.Y)
 		if not x then continue end
 		local length = math.sqrt(dx*dx+dy*dy)
@@ -1223,14 +1239,14 @@ end
 
 function Gaze.guard(c,input)
 	if destroyed or not Panel.focused or c~=ctl or c.frozen or c.uiBlocked or c.sleepYaw or c.vehicle then return end
-	if not (State.Chorus or State.Mine or State.Netherite or State.Fly or State.Craft) then
+	if not (State.Chorus or State.Mine or State.Netherite or State.AutoBase or State.Fly or State.Craft) then
 		if #Gaze.eyes>0 then table.clear(Gaze.eyes) end
 		return
 	end
 	Gaze.sample(c)
 	if Gaze.avoid(c) then
 		if input then input.pitch,input.yaw=c.pitch,c.yaw end
-		if inter and inter.leftHeld and (State.Chorus or State.Mine or State.Netherite) then setAttack(false) end
+		if inter and inter.leftHeld and (State.Chorus or State.Mine or State.Netherite or State.AutoBase) then setAttack(false) end
 	end
 end
 
@@ -1718,7 +1734,7 @@ local function aimAt(c, tx, ty, tz, dt, holdPitch)
 	local dx, dy, dz = tx - ex, ty - ey, tz - ez
 	local h = math.sqrt(dx * dx + dz * dz)
 	-- Controller.lookVec: dir = (-sin(yaw)cos(p), -sin(p), cos(yaw)cos(p))
-	local direct=State.Netherite and inNether() and not holdPitch
+	local direct=(State.AutoBase or State.Netherite and inNether()) and not holdPitch
 	local yawT = h > (direct and 1e-6 or 0.05) and math.deg(math.atan2(-dx, dz)) or c.yaw
 	local pitchT = math.deg(-math.atan2(dy, math.max(h, 1e-4)))
 	local blocked=Gaze.blocked(yawT,pitchT)
@@ -1989,7 +2005,7 @@ end
 		local a=Panel.digAim
 		if not a then return end
 		local now=os.clock()
-		if destroyed or not Panel.focused or c~=ctl or c~=a.owner or c.world~=a.world or not Depth.active() or State.Fly
+		if destroyed or not Panel.focused or c~=ctl or c~=a.owner or c.world~=a.world or not (Depth.active() or State.AutoBase) or State.Fly
 			or not interValid(inter) or inter~=a.actor or inter.enabled==false or c.frozen or c.uiBlocked or c.vehicle or c.sleepYaw
 			or menuIsOpen() or InventoryClient.carried or (ui and (ui.screen or ui.container or ui.chat and ui.chat.isOpen)) or UserInputService:GetFocusedTextBox()
 			or LP:GetAttribute("MC_Dead")==true or now-a.at>CONFIG.NetherAimFreshness
@@ -2021,6 +2037,7 @@ function Depth.oreReach(read,px,py,pz,x,y,z)
 	return true
 end
 function Depth.canDig(c,x,y,z)
+	if State.AutoBase then return Panel.base and Panel.base.canDig(c,x,y,z) end
 	if not Depth.active() then return true end
 	local px,py,pz=curCell(c)
 	local read=function(a,b,d) return clsLive(c.world,a,b,d) end
@@ -2103,7 +2120,7 @@ local function digCell(c, dt, bx, by, bz, escaping)
 	local t = inter and rawget(inter,"target")
 	local match=type(t)=="table" and t.x==tx and t.y==ty and t.z==tz
 	local aimed,diverted=false,false
-	local direct=State.Netherite and inNether()
+	local direct=State.AutoBase or State.Netherite and inNether()
 	local off=ALT[Dig.alt]
 	local ax,ay,az=tx+.5+off[1],ty+.5+off[2],tz+.5+off[3]
 	if direct then
@@ -6371,8 +6388,290 @@ end
 Visuals.init()
 Visuals.init=nil
 
+-- Auto Base: the same native digCell/Interaction.pick pipeline as Netherite.
+-- Excavation is bounded to a rectangular footprint and measured interaction reach.
+Panel.base={width=10,height=6,length=15,note="Готов к запуску",cleared=0,total=900}
+;(function()
+	local B=Panel.base
+	local cfg=CONFIG.Base
+	local Safezone=req(Shared,"Runtime","Safezone")
+	local Border=req(Shared,"Runtime","Border")
+	local function finite(n) return type(n)=="number" and n==n and math.abs(n)<math.huge end
+	local function allowed(x,z)
+		return type(Safezone)=="table" and type(Safezone.clientContains)=="function" and not Safezone.clientContains(x,z)
+			and type(Border)=="table" and type(Border.get)=="function" and type(Border.clientDim)=="function" and type(Border.blockOk)=="function"
+			and Border.blockOk(Border.get(Border.clientDim()),x,z)
+	end
+	function B.setSize(axis,value)
+		if B.job or axis~="width" and axis~="height" and axis~="length" then return false end
+		local n=tonumber(value)
+		local lo,hi=axis=="height" and 2 or 1,axis=="height" and cfg.maxHeight or cfg.maxSide
+		if not finite(n) or n%1~=0 or n<lo or n>hi then return false end
+		local w,h,l=B.width,B.height,B.length
+		if axis=="width" then w=n elseif axis=="height" then h=n else l=n end
+		if w*h*l>cfg.maxVolume then return false end
+		B[axis]=n B.total=w*h*l B.cleared=0
+		return true
+	end
+	function B.geometry(x,y,z,yaw,w,h,l)
+		local heading=((floor(yaw/90+.5)+1)%4+1)
+		local d=HEADINGS[heading]
+		local job={x=x,y=y,z=z,fx=d[1],fz=d[2],rx=d[2],rz=-d[1],w=w,h=h,l=l,
+			lo=-floor((w-1)/2),hi=w-1-floor((w-1)/2),path={},i=1,seen={},cleared=0,total=w*h*l,pass=1}
+		local function append(u,v)
+			local cx,cz=x+job.rx*u+job.fx*v,z+job.rz*u+job.fz*v
+			table.insert(job.path,{x=cx,y=y,z=cz,u=u,v=v,key=key3(cx,y,cz)})
+		end
+		-- Enter in the middle of row 0. Go to one edge, back along that cleared
+		-- row, then snake through successive rows without non-adjacent jumps.
+		for u=0,job.hi do append(u,0) end
+		for u=job.hi-1,job.lo,-1 do append(u,0) end
+		for v=1,l-1 do
+			if v%2==1 then for u=job.lo,job.hi do append(u,v) end
+			else for u=job.hi,job.lo,-1 do append(u,v) end end
+		end
+		return job
+	end
+	function B.inside(j,x,y,z)
+		local dx,dz=x-j.x,z-j.z
+		local u=dx*j.rx+dz*j.rz
+		local v=dx*j.fx+dz*j.fz
+		return u>=j.lo and u<=j.hi and v>=0 and v<j.l and y>=j.y and y<j.y+j.h
+	end
+	function B.canDig(c,x,y,z)
+		local j=B.job
+		local t=j and j.target
+		return j~=nil and t~=nil and c==j.owner and c.world==j.world and B.inside(j,x,y,z)
+			and t.x==x and t.y==y and t.z==z and allowed(x,z)
+	end
+	local function floorOK(w,x,y,z)
+		local cl=clsLive(w,x,y-1,z)
+		return solidFloor(cl) and band(cl,F_FALL)==0
+	end
+	local function loaded(w,x,z) return world_isLoaded(w,x,z) end
+	local function cellOK(c,x,y,z)
+		if not loaded(c.world,x,z) then return false,"Чанк не загружен" end
+		local cl=clsLive(c.world,x,y,z)
+		if band(cl,F_UNK+F_LIQ+F_HAZ)~=0 or dangerNearLive(c.world,x,y,z) then return false,"Лава, жидкость или опасный блок" end
+		if not allowed(x,z) then return false,"Защищённая зона / граница мира" end
+		if not isPassable(cl) then
+			if band(cl,F_UNB+F_AVOID)~=0 then return false,"Неподходящий или защищённый блок" end
+			-- Do not remove the last support under an out-of-volume gravity block.
+			local j=B.job
+			if j and y==j.y+j.h-1 and band(clsLive(c.world,x,y+1,z),F_FALL)~=0 then return false,"Сыпучий потолок за границей базы" end
+		end
+		return true,cl
+	end
+	function B.prepare(c)
+		if not c or not Rescue.canAct(c) or not interValid(inter) then return nil,"Дождись свободного ввода" end
+		if not bestTool("pickaxe") then return nil,"Нужна кирка в хотбаре" end
+		if type(inter.reach)~="function" or type(inter.pick)~="function" or not BlockRaycast then return nil,"Нет API взаимодействия" end
+		local x,y,z=curCell(c)
+		if not finite(c.yaw) or not loaded(c.world,x,z) or c.sim.onGround~=true or math.abs(c.sim.y-y)>.15 or not floorOK(c.world,x,y,z) then return nil,"Встань на ровный твёрдый пол" end
+		local w,h,l=B.width,B.height,B.length
+		if w<1 or l<1 or h<2 or w>cfg.maxSide or l>cfg.maxSide or h>cfg.maxHeight or w*h*l>cfg.maxVolume then return nil,"Размер вне допустимого диапазона" end
+		local _,ey=c:eyePos()
+		local reach=inter:reach()
+		if not finite(ey) or not finite(reach) or reach<=0 then return nil,"Неизвестна дальность копки" end
+		local maxH=math.min(cfg.maxHeight,math.floor(ey-y+reach-.25)+1)
+		if h>maxH then return nil,("С пола достижимо до %d блоков в высоту"):format(math.max(0,maxH)) end
+		if y<MIN_Y or y+h>MAX_Y then return nil,"Высота выходит за границы мира" end
+		if not allowed(x,z) then return nil,"Старт в защищённой зоне" end
+		local j=B.geometry(x,y,z,c.yaw,w,h,l)
+		j.owner,j.world,j.dim=c,c.world,LP:GetAttribute("MC_Dimension")
+		return j
+	end
+	function B.start(j)
+		PlayerTools.reset()
+		ExplosiveAura.reset()
+		Retry.clear()
+		Explore.reset()
+		Farm.pause()
+		Chorus.reset()
+		Buried.reset()
+		Eat.stop()
+		releaseKeys()
+		dropTarget(nil)
+		Brain.fleeing=false
+		State.Mine,State.Netherite,State.Chorus,State.AutoBase=false,false,false,true
+		B.job,B.cleared,B.total=j,0,j.total
+		B.note="Копаю область"
+		B.nextAt=0
+		refreshUi()
+		setStatus(("Auto Base · %d × %d × %d"):format(j.w,j.h,j.l))
+	end
+	function B.stop(note)
+		if B.job or State.AutoBase then
+			State.AutoBase=false
+			B.job=nil
+			releaseKeys()
+			digReset()
+			clearPath()
+			B.note=note or "Остановлена"
+			refreshUi()
+			setStatus("Auto Base · "..B.note)
+		end
+	end
+	local function pause(j,note,now,delay)
+		j.target,j.moveSince,j.moveBest,j.clearSince=nil,nil,nil,nil
+		releaseKeys() digReset()
+		B.note=note
+		B.nextAt=now+(delay or .25)
+		statusOnce("Auto Base · "..note)
+	end
+	local function cellStatus(p,y)
+		return ("%d, %d, %d"):format(p.x,y,p.z)
+	end
+	local function render(j,now)
+		if not State.Path then return end
+		local t=j.target
+		local tag=j.i..":"..(t and key3(t.x,t.y,t.z) or "move")
+		if j.renderTag~=tag or not Render.route then
+			local path={}
+			for i=j.i,math.min(#j.path,j.i+15) do
+				local p=j.path[i]
+				local breaks={}
+				if i==j.i then
+					for h=0,j.h-1 do
+						if not isPassable(clsLive(j.world,p.x,j.y+h,p.z)) then table.insert(breaks,{p.x,j.y+h,p.z}) end
+					end
+				end
+				path[#path+1]={x=p.x,y=j.y,z=p.z,breaks=breaks}
+			end
+			local x,y,z=curCell(j.owner)
+			drawPath(path,1,x,y,z)
+			j.renderTag=tag
+		end
+		Render.drawAt=now
+	end
+	local function dig(j,c,p,y,dt,now)
+		local ok,cl=cellOK(c,p.x,y,p.z)
+		if not ok then pause(j,cl.." · "..cellStatus(p,y),now,1) return false end
+		if isPassable(cl) then
+			local t=j.target
+			if t and t.x==p.x and t.y==y and t.z==p.z then j.target=nil setAttack(false) digReset() end
+			return true
+		end
+		j.clearSince=nil
+		local id=c.world:getBlock(p.x,y,p.z)
+		local name=normId(BlockRegistry.name(id)) or ""
+		if type(inter.survival.blockRestricted)=="function" and inter.survival:blockRestricted("break",id) then pause(j,"Игра запрещает ломать этот блок",now,1) return false end
+		if not j.target or j.target.x~=p.x or j.target.y~=y or j.target.z~=p.z then
+			digReset()
+			j.target={x=p.x,y=y,z=p.z}
+		end
+		-- Prefer the actual tools owned by the player; never require a shovel
+		-- for dirt or gravel when only a pickaxe is available.
+		local soil=Falling.shovelBlock(id) or name:find("dirt",1,true) or name=="grass_block" or name=="soul_sand" or name=="soul_soil" or name=="clay"
+		local wood=name:match("_log$") or name:match("_wood$") or name:match("_planks$")
+		Dig.tool=soil and bestTool("shovel") and "shovel" or wood and bestTool("axe") and "axe" or "pickaxe"
+		releaseMove()
+		local result=digCell(c,dt,p.x,y,p.z,false)
+		B.note="Копаю · "..cellStatus(p,y)
+		if result=="stalled" or result=="unsafe" then pause(j,"Блок не отвечает · "..cellStatus(p,y),now,2) end
+		return false
+	end
+	local function verify(j,c,now)
+		releaseKeys()
+		j.target=nil
+		B.note="Проверяю всю область"
+		-- All columns, not just ones that were previously marked complete.
+		j.verify=j.verify or {u=j.lo,v=0,h=0,count=0,remaining=0}
+		local v=j.verify
+		for _=1,cfg.verifyBudget do
+			local x,z=j.x+j.rx*v.u+j.fx*v.v,j.z+j.rz*v.u+j.fz*v.v
+			if not loaded(c.world,x,z) then B.note="Проверка · жду загрузку чанка" return end
+			if isPassable(clsLive(c.world,x,j.y+v.h,z)) then v.count+=1 else v.remaining+=1 end
+			v.h+=1
+			if v.h>=j.h then v.h=0 v.u+=1 end
+			if v.u>j.hi then v.u=j.lo v.v+=1 end
+			if v.v>=j.l then
+				B.cleared=v.count
+				if v.remaining==0 then B.stop("Готово · "..j.total.." клеток") return end
+				if j.pass<cfg.maxPasses then
+					local rev={}
+					for i=#j.path,1,-1 do rev[#rev+1]=j.path[i] end
+					j.path,j.i,j.verify,j.seen,j.cleared,j.pass=rev,1,nil,{},0,j.pass+1
+					j.renderTag=nil B.cleared=0 B.note="Повторная расчистка"
+				else
+					B.stop("Остались блоки: "..v.remaining)
+				end
+				return
+			end
+		end
+	end
+	function B.tick(c,dt,now)
+		local j=B.job
+		if not j then B.stop("Нет области") return end
+		if j.owner~=c or j.world~=c.world or j.dim~=LP:GetAttribute("MC_Dimension") then B.stop("Мир сменился") return end
+		if not Rescue.canAct(c) or Eat.active or LP:GetAttribute("MC_Dead")==true then pause(j,"Ожидаю свободный ввод",now,.1) return end
+		local hp=LP:GetAttribute("MC_Health")
+		if finite(hp) and hp<=CONFIG.Rescue.lowHp then pause(j,"Низкое здоровье",now,1) return end
+		if #Threats.list>0 or Rescue.inLava(c) then pause(j,"Угроза рядом · остановка",now,1) return end
+		if not bestTool("pickaxe") then pause(j,"Нет кирки в хотбаре",now,1) return end
+		if now<(B.nextAt or 0) then releaseKeys() return end
+		local x,y,z=curCell(c)
+		if y~=j.y or not B.inside(j,x,y,z) then B.stop("Игрок вышел за пределы области") return end
+		local buried=Buried.target(c)
+		if buried then
+			if not B.inside(j,buried.x,buried.y,buried.z) then pause(j,"Гравий за пределами области",now,1) return end
+			dig(j,c,buried,buried.y,dt,now)
+			return
+		end
+		if j.i>#j.path then clearPath() verify(j,c,now) return end
+		local p=j.path[j.i]
+		local distance=math.abs(x-p.x)+math.abs(z-p.z)
+		if distance>1 then B.stop("Игрок ушёл с маршрута · запусти заново") return end
+		if not loaded(c.world,p.x,p.z) then pause(j,"Чанк не загружен",now,.5) return end
+		if not floorOK(c.world,p.x,j.y,p.z) then pause(j,"Нет безопасного пола · "..cellStatus(p,j.y-1),now,1) return end
+		-- Always clear feet/head before advancing. An unexpected fallen block
+		-- is dug again instead of walking into it. Never dig below the room.
+		for _,h in {1,0} do
+			if not dig(j,c,p,j.y+h,dt,now) then render(j,now) return end
+		end
+		local dx,dz=c.sim.x-p.x-.5,c.sim.z-p.z-.5
+		local d2=dx*dx+dz*dz
+		if distance~=0 or d2>cfg.centerTolerance^2 then
+			j.target=nil j.clearSince=nil setAttack(false) digReset()
+			if Falling.inColumn(p.x,j.y,p.z) then pause(j,"Жду падение гравия",now,CONFIG.GravelSettleSec) return end
+			if not j.moveBest or d2<j.moveBest-.02 then j.moveBest,j.moveSince=d2,now end
+			if now-(j.moveSince or now)>cfg.moveTimeout then pause(j,"Проход не выполняется · повтор",now,1) return end
+			walkToward(c,dt,p.x+.5,p.z+.5,false,false)
+			B.note="Перехожу в соседнюю колонку"
+			render(j,now) return
+		end
+		releaseMove()
+		j.moveSince,j.moveBest=nil,nil
+		for h=2,j.h-1 do
+			if not dig(j,c,p,j.y+h,dt,now) then render(j,now) return end
+		end
+		-- Let falling entities settle before considering the column cleared.
+		if Falling.inColumn(p.x,j.y,p.z) then j.clearSince=nil pause(j,"Жду оседание блоков",now,CONFIG.GravelSettleSec) return end
+		if not j.clearSince then j.clearSince=now return end
+		if now-j.clearSince<cfg.confirmSec then return end
+		j.clearSince,j.target=nil,nil
+		setAttack(false) digReset()
+		if not j.seen[p.key] then j.seen[p.key]=true j.cleared+=j.h B.cleared=j.cleared end
+		j.i+=1 j.renderTag=nil
+	end
+end)()
+
 local function setFlag(k, on)
 	if destroyed then
+		return
+	end
+	if k=="AutoBase" then
+		if not on then Panel.base.stop("Остановлена") return end
+		local c=ensureController()
+		local ok,j,why=pcall(Panel.base.prepare,c)
+		if not ok then
+			Panel.base.note="Ошибка проверки области"
+			Panel.guard("Auto Base prepare",function() error(j) end)
+			setStatus("Auto Base · "..Panel.base.note)
+			return
+		end
+		if not j then Panel.base.note=why setStatus("Auto Base · "..why) return end
+		Panel.base.start(j)
 		return
 	end
 	if on and (k == "Xray" or k == "Mine" or k == "Chorus" or k == "Craft" or k == "Fly" or k == "Netherite") then
@@ -6410,6 +6709,7 @@ local function setFlag(k, on)
 	if (k=="Eat" and not on) or k=="Fly" or (k=="AntiDie" and not on) then Eat.stop() end
 	if k=="AntiDie" or k=="Fly" then Rescue.reset() Rescue.nextSwap=0 end
 	if k=="AutoTotem" and not State.AntiDie then Rescue.nextSwap=0 end
+	if on and State.AutoBase and (k=="Mine" or k=="Netherite" or k=="Chorus" or k=="Craft" or k=="Fly") then Panel.base.stop("Выбран другой режим") end
 	State[k] = on
 	if not on and Visuals.live[k] then Visuals.drop(k) end
 	if k=="KillAura" or k=="SilentAim" then PlayerTools.reset() end
@@ -6474,6 +6774,7 @@ local function setFlag(k, on)
 end
 
 local function stopAll()
+	Panel.base.stop("Остановлена")
 	Visuals.reset()
 	Buried.reset()
 	Rescue.reset()
@@ -6590,6 +6891,7 @@ local function farmFrame(dt)
 	local dimension=LP:GetAttribute("MC_Dimension")
 	updateHeightBounds()
 	if lastWorld and (not c or lastWorld ~= c.world or lastDimension~=dimension) then
+		Panel.base.stop("Мир сменился")
 		PlayerTools.reset()
 		PlayerTools.clear()
 		Buried.reset()
@@ -6704,11 +7006,18 @@ local function farmFrame(dt)
 			Progress.pause(c,now)
 			statusOnce("Anti Die · жду восстановления HP")
 			return
-		elseif State.Eat or State.Mine or State.Netherite or State.Chorus then stopAll() return end
+		elseif State.Eat or State.Mine or State.Netherite or State.Chorus or State.AutoBase then stopAll() return end
 	end
 	if Seller.phase~="idle" then Eat.stop() Progress.pause(c,now) return end
 	if not emergency and Eat.tick(c,now) then Progress.pause(c,now) return end
 	if emergency and Eat.active then Eat.stop() end
+	-- Excavation owns movement and block attack while enabled. Existing
+	-- sell/craft/combat toggles are left intact but do not compete for input.
+	if State.AutoBase then
+		local ok,why=pcall(Panel.base.tick,c,dt,now)
+		if not ok then Panel.base.stop("Ошибка задачи") Panel.guard("Auto Base",function() error(why) end) end
+		return
+	end
 	if State.CrystalAura or State.AnchorAura then
 		local ok,engaged=pcall(ExplosiveAura.tick,c,now)
 		if not ok then
@@ -7153,7 +7462,7 @@ local function buildGui()
 	label(main,77,5,108,52,"LUCID",26,bright,false,bold)
 	box(main,189,12,1,356,rule)
 	local pages,tabs,page={},{},nil
-	local titles={AutoTotem="Auto Totem",Visuals="Визуалы",WorldFX="Частицы мира",RiverMist="Утренний туман",ShaderSky="Shader Sky",Farm="Добыча",Protection="Защита",World="Мир",ESP="Блок ESP",Combat="PvP",Explosives="Взрывные ауры",ESPColor="Цвет подсветки",Settings="Настройки",Maps="Карты",Unload="Выход",
+	local titles={AutoTotem="Auto Totem",Visuals="Визуалы",WorldFX="Частицы мира",RiverMist="Утренний туман",ShaderSky="Shader Sky",Farm="Добыча",Base="Auto Base",AutoBase="Auto Base",Protection="Защита",World="Мир",ESP="Блок ESP",Combat="PvP",Explosives="Взрывные ауры",ESPColor="Цвет подсветки",Settings="Настройки",Maps="Карты",Unload="Выход",
 		Mine="Авто-майн",Netherite="Авто-незерит",Chorus="Хорус",Craft="Автокрафт",Sell="Автопродажа",Fly="Horizon",Path="Маршрут",Xray="X-Ray",Eat="Автоеда",AntiDie="Anti Die",StorageESP="Подсветка блоков",ESPTracers="Трассеры",ESPChest="Сундуки",ESPBarrel="Бочки",ESPEnderChest="Эндер-сундуки",KillAura="Kill Aura",CrystalAura="Crystal Aura",AnchorAura="Anchor Aura",SilentAim="Silent Aim",AuraFast="Быстрый КД",PlayerESP="Player ESP",PlayerNames="Неймтеги",PlayerBoxes="Боксы"}
 	local heading=label(main,211,4,246,52,"Добыча",25,bright,false,bold)
 	local function selectPage(name)
@@ -7162,7 +7471,7 @@ local function buildGui()
 		heading.Text=titles[name]
 		for k,p in pages do p.Visible=k==page end
 		for k,t in tabs do
-			local on=k==page or (k=="Farm" and page=="Maps") or (k=="ESP" and page=="ESPColor") or (k=="Combat" and page=="Explosives")
+			local on=k==page or (k=="Farm" and (page=="Maps" or page=="Base")) or (k=="ESP" and page=="ESPColor") or (k=="Combat" and page=="Explosives")
 			t.bg.BackgroundTransparency=on and 0 or 1
 			t.strip.Visible=on
 			t.tint(on and accent or bright)
@@ -7172,7 +7481,7 @@ local function buildGui()
 		p.Position=UDim2.fromOffset(217,60)
 		animate(p,.14,{Position=UDim2.fromOffset(211,60)})
 	end
-	for _,name in {"Farm","Protection","World","ESP","Combat","Explosives","Visuals","Settings","Maps","ESPColor","Unload"} do
+	for _,name in {"Farm","Base","Protection","World","ESP","Combat","Explosives","Visuals","Settings","Maps","ESPColor","Unload"} do
 		local p=box(main,211,60,288,254)
 		p.Name="Page_"..name
 		p.Visible=false
@@ -7235,7 +7544,31 @@ local function buildGui()
 	local bars={}
 	for i=1,4 do bars[i]=box(farm,6+(i-1)*71,54,63,6,sub,3) end
 	box(farm,0,75,288,1,rule)
-	for i,k in {"Mine","Netherite","Chorus","Sell"} do toggle(farm,k,76+44*(i-1),44) end
+	for i,k in {"Mine","Netherite","Chorus","Sell"} do toggle(farm,k,76+34*(i-1),34) end
+	button(farm,0,216,288,38,"Auto Base  ›",sub,bright,function() selectPage("Base") end).Name="OpenAutoBase"
+	local baseStatus,baseCount
+	do
+		local p=pages.Base
+		local B=Panel.base
+		for i,entry in {{"width","Ширина"},{"height","Высота"},{"length","Длина"}} do
+			local axis,caption=entry[1],entry[2]
+			local x=(i-1)*96
+			label(p,x,0,90,25,caption,13,muted,true)
+			local field=make("TextBox",p,x,26,90,39,sub,8)
+			field.Name="Base_"..axis
+			text(field,tostring(B[axis]),20,bright,true,bold)
+			field.ClearTextOnFocus=false
+			track(field.FocusLost:Connect(function()
+				if not B.setSize(axis,field.Text) then B.note=B.job and "Останови базу для изменения размеров" or "Размер вне диапазона (объём ≤ 4096)" end
+				field.Text=tostring(B[axis])
+			end))
+		end
+		toggle(p,"AutoBase",75,47)
+		baseCount=label(p,2,126,284,25,"0 / 900 клеток",15,accent)
+		baseStatus=label(p,2,152,284,60,"Готов к запуску",13,muted)
+		baseStatus.TextWrapped=true
+		button(p,0,220,288,34,"‹  Добыча",sub,bright,function() selectPage("Farm") end).Name="BaseBack"
+	end
 	toggle(pages.Protection,"AntiDie",0,61,"Лава, еда и запасной тотем")
 	toggle(pages.Protection,"Eat",62,61,"При голоде 10/20 и ниже")
 	toggle(pages.Protection,"AutoTotem",124,58,"Только в свободную левую руку")
@@ -7541,6 +7874,9 @@ local function buildGui()
 				local row=Farm.rows[k]
 				stat.Text=("%d шт.   ·   %d блоков   ·   %s"):format(row.amount,row.dug,clock(row.elapsed))
 			end
+		elseif page=="Base" then
+			baseCount.Text=("%d / %d клеток"):format(Panel.base.cleared,Panel.base.total)
+			baseStatus.Text=Panel.base.note
 		elseif page=="Combat" then
 			local charge,delay=PlayerTools.meter()
 			combatCharge.Text=charge and ("КД %d%% / %d%%   ·   %.2f с"):format(math.round(charge*100),math.round(PlayerTools.minCharge()*100),delay*PlayerTools.minCharge()) or "КД  —"
@@ -7594,6 +7930,7 @@ end
 
 destroy = function()
 	if destroyed then return end
+	Panel.base.stop("Выгрузка")
 	ExplosiveAura.reset("Выключены")
 	destroyed = true
 	Visuals.reset()
