@@ -1,6 +1,6 @@
 --!nocheck
 --[[
-	LUCID • Miner v15 Premium | Luau | исходник diamond_xray_miner_v6.lua
+	LUCID • Miner v16 Premium | Luau | исходник diamond_xray_miner_v6.lua
 	Авто-майн и авто-незерит продолжают тоннель на текущей высоте без разворотов по таймеру.
 	Если нет безопасной клетки, работа приостанавливается. Учитываются только загруженные блоки.
 	Карта X/Z показывает последние точки сессии, счётчик добычи использует прирост инвентаря.
@@ -26,6 +26,12 @@ local UserInputService = game:GetService("UserInputService")
 local CONFIG = {
 	Radius = 24, -- блоков, радиус подсветки и поиска руды
 	MaxMarkers = 200,
+	-- Dump_121052588875852, World.BlockRegistry.txt. Names resolved by tryId at startup.
+	StorageESP = {radius=28,maxMarkers=96,interval=1.2,budgetMs=1.5,
+		names={ESPChest={"chest","trapped_chest"},ESPBarrel={"barrel"},ESPEnderChest={"ender_chest"}},
+		colors={ESPChest=Color3.fromRGB(255,185,65),ESPBarrel=Color3.fromRGB(90,220,150),ESPEnderChest=Color3.fromRGB(185,110,255)},
+		hex={ESPChest="#FFB941",ESPBarrel="#5ADC96",ESPEnderChest="#B96EFF"}},
+	GravelSettleSec = .35,
 	ScanInterval = 1.0,
 	ScanBudgetMs = 3,
 
@@ -264,6 +270,23 @@ if oreCount == 0 then
 end
 local ChorusSet, chorusCount, chorusMissing = idsOf(CONFIG.ChorusNames)
 local DebrisSet, debrisCount = idsOf(CONFIG.Netherite.names)
+local StorageSet,StorageCount={},{}
+for kind,names in CONFIG.StorageESP.names do
+	local set,count=idsOf(names)
+	StorageCount[kind]=count
+	for id in set do StorageSet[id]=kind end
+end
+-- BlockEntityVisuals.sortBlocks groups copper-chest variants by this exact
+-- name fragment. Discover only names that the live registry actually contains.
+if type(BlockRegistry.COUNT)=="number" and BlockRegistry.COUNT>=1 and BlockRegistry.COUNT<=65536 then
+	for id=1,BlockRegistry.COUNT-1 do
+		local name=BlockRegistry.name(id)
+		if type(name)=="string" and name:find("copper_chest",1,true) and not StorageSet[id] then
+			StorageSet[id]="ESPChest"
+			StorageCount.ESPChest+=1
+		end
+	end
+end
 local function inNether()
 	return LP:GetAttribute("MC_Dimension") == (Dims and Dims.NETHER or "minecraft:the_nether")
 end
@@ -356,7 +379,7 @@ end
 ---------------------------------------------------------------------------
 -- Состояние, ввод, интерфейс
 ---------------------------------------------------------------------------
-local State = { Xray = false, Mine = false, Sell = true, AntiDie = false, Eat = false, Craft = false, Chorus = false, Netherite = false, Fly = false, Path = CONFIG.ShowPath }
+local State = { Xray = false, Mine = false, Sell = true, AntiDie = false, Eat = false, Craft = false, Chorus = false, Netherite = false, Fly = false, Path = CONFIG.ShowPath, StorageESP=false, ESPTracers=false, ESPChest=true, ESPBarrel=true, ESPEnderChest=true }
 local connections = {}
 local destroyed = false
 local gui, statusLabel, buttons = nil, nil, {}
@@ -592,8 +615,8 @@ end
 ---------------------------------------------------------------------------
 local Scanner = { serial = 0, found = {}, running = nil, lastStart = -1e9, ready = false }
 
-local function newScan(world, ex, ey, ez, wantOre, wantChorus, wantDebris)
-	local r = CONFIG.Radius
+local function newScan(world, ex, ey, ez, wantOre, wantChorus, wantDebris, wantStorage)
+	local r = wantStorage and CONFIG.StorageESP.radius or CONFIG.Radius
 	local r2 = r * r
 	return coroutine.wrap(function()
 		local found = {}
@@ -610,7 +633,9 @@ local function newScan(world, ex, ey, ez, wantOre, wantChorus, wantDebris)
 						local dy = y + 0.5 - ey
 						if dx * dx + dy * dy + dz * dz <= r2 then
 							local id = world:getBlock(x, y, z)
-							if wantOre and OreSet[id] then
+							if wantStorage and StorageSet[id] then
+								found[#found + 1] = { x=x,y=y,z=z,d=dx*dx+dy*dy+dz*dz,k=StorageSet[id],id=id }
+							elseif wantOre and OreSet[id] then
 								found[#found + 1] = { x = x, y = y, z = z, d = dx * dx + dy * dy + dz * dz, k = "ore", id = id }
 							elseif wantDebris and DebrisSet[id] then
 								found[#found + 1] = { x = x, y = y, z = z, d = dx * dx + dy * dy + dz * dz, k = "debris", id = id }
@@ -696,7 +721,7 @@ local function makeMarker(x, y, z, fillColor, lineColor)
 	wire.Parent = part
 
 	part.Parent = ensureFolder()
-	return part
+	return part,fill,wire
 end
 
 local function clearMarkers()
@@ -763,6 +788,157 @@ local function clipLine(a, b, w, h)
 	lo, hi = clipAxis(a.Y, dy, h, lo, hi)
 	if lo >= hi then return end
 	return a.X + dx * lo, a.Y + dy * lo, dx * (hi - lo), dy * (hi - lo)
+end
+
+-- ESP for loaded storage blocks; independent of the mining scanner and ore markers.
+local StorageESP={markers={},lines={},used=0,found={},lastStart=-math.huge,counts={}}
+function StorageESP.hideLines()
+	for i=1,StorageESP.used do StorageESP.lines[i].Visible=false end
+	StorageESP.used=0
+end
+function StorageESP.remove(key)
+	local m=StorageESP.markers[key]
+	if m then
+		m.part:Destroy()
+		StorageESP.markers[key]=nil
+	end
+end
+function StorageESP.clear()
+	for key in StorageESP.markers do StorageESP.remove(key) end
+	StorageESP.running,StorageESP.world,StorageESP.dimension=nil,nil,nil
+	StorageESP.found,StorageESP.counts={},{}
+	StorageESP.lastStart,StorageESP.nextRefresh=-math.huge,0
+	StorageESP.hideLines()
+end
+function StorageESP.active()
+	return State.StorageESP and (State.ESPChest or State.ESPBarrel or State.ESPEnderChest)
+end
+function StorageESP.refresh(c)
+	local counts,want={},{}
+	local ex,ey,ez=c:eyePos()
+	local total=0
+	for _,o in StorageESP.found do
+		if not State[o.k] or not world_isLoaded(c.world,o.x,o.z)
+			or o.y<MIN_Y or o.y>MAX_Y
+			or (o.x+.5-ex)^2+(o.y+.5-ey)^2+(o.z+.5-ez)^2>CONFIG.StorageESP.radius^2
+			or StorageSet[c.world:getBlock(o.x,o.y,o.z)]~=o.k then continue end
+		total+=1
+		if total>CONFIG.StorageESP.maxMarkers then break end
+		local key=key3(o.x,o.y,o.z)
+		want[key]=o
+		counts[o.k]=(counts[o.k] or 0)+1
+	end
+	for key,m in StorageESP.markers do
+		local o=want[key]
+		if not o or m.kind~=o.k or not m.part.Parent then StorageESP.remove(key) end
+	end
+	for key,o in want do
+		if not StorageESP.markers[key] then
+			local color=CONFIG.StorageESP.colors[o.k]
+			local part,fill,wire=makeMarker(o.x,o.y,o.z,color,color)
+			part.Name="StorageESPAnchor"
+			StorageESP.markers[key]={part=part,fill=fill,wire=wire,kind=o.k,
+				position=Vector3.new(o.x+.5,o.y+.5,o.z+.5)*STUDS}
+		end
+	end
+	StorageESP.counts=counts
+end
+function StorageESP.tick(c,now,dimension)
+	if not c or not StorageESP.active() then
+		if StorageESP.world or next(StorageESP.markers) or StorageESP.used>0 then StorageESP.clear() end
+		return
+	end
+	if StorageESP.world~=c.world or StorageESP.dimension~=dimension then
+		StorageESP.clear()
+		StorageESP.world,StorageESP.dimension=c.world,dimension
+	end
+	if not StorageESP.running and now-StorageESP.lastStart>=CONFIG.StorageESP.interval then
+		StorageESP.lastStart=now
+		local x,y,z=c:eyePos()
+		StorageESP.running=newScan(c.world,x,y,z,false,false,false,true)
+	end
+	if StorageESP.running then
+		local t0=os.clock()
+		for _=1,6 do
+			local ok,done,found=pcall(StorageESP.running)
+			if not ok then
+				StorageESP.running=nil
+				error(done)
+			end
+			if done then
+				-- Retain the nearest candidates per type so a dense room cannot
+				-- crowd out another type when its independent toggle is enabled.
+				local near,counts={},{}
+				for _,o in found do
+					local n=counts[o.k] or 0
+					if n<CONFIG.StorageESP.maxMarkers*2 then
+						near[#near+1]=o
+						counts[o.k]=n+1
+					end
+				end
+				StorageESP.found=near
+				StorageESP.nextRefresh=0
+				StorageESP.running=nil
+				break
+			end
+			if (os.clock()-t0)*1000>=CONFIG.StorageESP.budgetMs then break end
+		end
+	end
+	-- Validate live cells even between completed scans; remove unloaded/stale markers promptly.
+	if now>=(StorageESP.nextRefresh or 0) then
+		StorageESP.nextRefresh=now+.12
+		StorageESP.refresh(c)
+	end
+end
+function StorageESP.color(kind,hex)
+	if not CONFIG.StorageESP.colors[kind] or type(hex)~="string" then return false end
+	hex=hex:match("^%s*#?(%x%x%x%x%x%x)%s*$")
+	if not hex then return false end
+	local color=Color3.fromRGB(tonumber(hex:sub(1,2),16),tonumber(hex:sub(3,4),16),tonumber(hex:sub(5,6),16))
+	CONFIG.StorageESP.colors[kind]=color
+	CONFIG.StorageESP.hex[kind]="#"..hex:upper()
+	for _,m in StorageESP.markers do
+		if m.kind==kind then m.fill.Color3=color m.wire.Color3=color end
+	end
+	for _,line in StorageESP.lines do line.Visible=false end
+	StorageESP.used=0
+	return true
+end
+function StorageESP.paint()
+	if destroyed or not StorageESP.overlay or not StorageESP.active() or not State.ESPTracers then return StorageESP.hideLines() end
+	local cam=workspace.CurrentCamera
+	if not cam or cam.ViewportSize.X<2 or cam.ViewportSize.Y<2 then return StorageESP.hideLines() end
+	local w,h=cam.ViewportSize.X,cam.ViewportSize.Y
+	local origin=Vector2.new(w*.5,h-2)
+	local used=0
+	for _,m in StorageESP.markers do
+		if not State[m.kind] or not m.part.Parent then continue end
+		local p=cam:WorldToViewportPoint(m.position)
+		if not (p.Z>0 and math.abs(p.X)<math.huge and math.abs(p.Y)<math.huge) then continue end
+		local x,y,dx,dy=clipLine(origin,p,w,h)
+		if not x then continue end
+		local length=math.sqrt(dx*dx+dy*dy)
+		if not (length>=.5 and length<math.huge) then continue end
+		used+=1
+		local line=StorageESP.lines[used]
+		if not line then
+			line=Instance.new("Frame")
+			line.Name="StorageTracer"
+			line.AnchorPoint=Vector2.new(.5,.5)
+			line.BorderSizePixel=0
+			line.Active=false
+			line.ZIndex=4
+			line.Parent=StorageESP.overlay
+			StorageESP.lines[used]=line
+		end
+		line.BackgroundColor3=CONFIG.StorageESP.colors[m.kind]
+		line.Position=UDim2.fromOffset(x+dx/2,y+dy/2)
+		line.Size=UDim2.fromOffset(length+1,2)
+		line.Rotation=math.deg(math.atan2(dy,dx))
+		line.Visible=true
+	end
+	for i=used+1,StorageESP.used do StorageESP.lines[i].Visible=false end
+	StorageESP.used=used
 end
 
 local function hideLines(used)
@@ -877,6 +1053,82 @@ local function toLocalX(x)
 		end
 	end
 	return x
+end
+
+-- Dump_121052588875852: Entity.Defs.Builtin (falling_block, width/height .98,
+-- data.block), Entities.all/onMove and SurvivalItems (shovels).
+local Falling={nextSwap=0}
+function Falling.shovelBlock(id)
+	if band(classify(id),F_FALL)==0 then return false end
+	local name=BlockRegistry.name(id)
+	return type(name)=="string" and name:match("anvil$")==nil
+end
+function Falling.equipShovel(now)
+	local slot=bestTool("shovel")
+	if slot then return slot end
+	local src=bestTool("shovel",9,35)
+	if not src then return nil end
+	if not InventoryClient.ready or InventoryClient.carried or InventoryClient.mode=="spectator"
+		or menuIsOpen() or (ui and (ui.screen or ui.container)) or now<Falling.nextSwap then return nil end
+	local dest,free
+	for i=36,44 do if not InventoryClient.slots[i] then dest=i break end end
+	if not dest then
+		-- The dumped SWAP branch reliably moves into an empty hotbar slot.
+		-- If the hotbar is full, first move a nonessential stack to an empty inventory slot.
+		for i=9,35 do if not InventoryClient.slots[i] then free=i break end end
+		if not free then return nil end
+		local pick=bestTool("pickaxe")
+		for i=44,36,-1 do
+			local st=InventoryClient.slots[i]
+			if i~=pick and st and st.id and st.count and st.count>0
+				and normId(st.id)~="totem_of_undying" and normId(st.id)~="shield"
+				and not (FoodRules and FoodRules.food and FoodRules.food(st)) then dest=i break end
+		end
+	end
+	if not dest then return nil end
+	local folder=MC:FindFirstChild("Remotes")
+	if not folder or not folder:FindFirstChild("InvClick") then return nil end
+	Falling.nextSwap=now+2
+	setAttack(false)
+	if free then
+		local old=InventoryClient.slots[dest]
+		local id,count=old.id,old.count
+		local function same(st) return st and st.id==id and st.count==count end
+		local ok=pcall(InventoryClient.click,InventoryClient,dest,0,0)
+		if ok and same(InventoryClient.carried) and not InventoryClient.slots[dest] and not InventoryClient.slots[free] then
+			pcall(InventoryClient.click,InventoryClient,free,0,0)
+		end
+		if InventoryClient.carried then
+			if same(InventoryClient.carried) and not InventoryClient.slots[dest] then
+				pcall(InventoryClient.click,InventoryClient,dest,0,0)
+			end
+			return nil
+		end
+		if not same(InventoryClient.slots[free]) or InventoryClient.slots[dest] then return nil end
+	end
+	if InventoryClient.carried or InventoryClient.slots[dest] then return nil end
+	local expected=InventoryClient.slots[src]
+	local id,count=expected.id,expected.count
+	setAttack(false)
+	local ok=pcall(InventoryClient.click,InventoryClient,src,dest-36,2)
+	local actual=InventoryClient.slots[dest]
+	if ok and actual and actual.id==id and actual.count==count and toolTier(normId(id),"shovel")>0 then return dest end
+	return nil
+end
+function Falling.inColumn(x,y,z)
+	if not Entities or type(Entities.all)~="function" then return false end
+	local ok,all=pcall(Entities.all)
+	if not ok or type(all)~="table" then return false end
+	local function intersects(a,b,c)
+		return type(a)=="number" and type(b)=="number" and type(c)=="number"
+			and math.abs(toLocalX(a)-(x+.5))<.99 and math.abs(c-(z+.5))<.99
+			and b>y-.99 and b<y+6
+	end
+	for _,e in all do
+		if type(e)=="table" and e.type=="minecraft:falling_block" and not e.removed
+			and (intersects(e.x,e.y,e.z) or intersects(e.tx,e.ty,e.tz)) then return true end
+	end
+	return false
 end
 
 -- Dump_121052588875852: EntityTypes.txt и Entity.Defs.Mobs2, Entities.onMove.
@@ -1150,7 +1402,7 @@ local function makePlanner(world, spec)
 			if not c2 then
 				return nil
 			end
-			if not solidFloor(cls(x, y - 1, z)) then
+			if not solidFloor(cls(x, y - 1, z)) or (sealed and band(cls(x,y-1,z),F_FALL)~=0) then
 				return nil
 			end
 			return c1 + c2
@@ -1510,7 +1762,7 @@ local Dig = { key = nil, since = 0, lastActive = 0, alt = 1, mismatchSince = nil
 
 local function digReset()
 	Dig.attempt=0
-	Dig.key, Dig.override, Dig.mismatchSince, Dig.altRot, Dig.stalls, Dig.progress = nil, nil, nil, 0, 0, nil
+	Dig.key, Dig.override, Dig.mismatchSince, Dig.altRot, Dig.stalls, Dig.progress, Dig.id = nil, nil, nil, 0, 0, nil, nil
 end
 
 -- SmpClient.attach: Event("chat", text, sender). Таймеры заданы локально.
@@ -1562,7 +1814,7 @@ end
 -- Ломает клетку (bx,by,bz). Возвращает "digging" | "done" | "unsafe" | "stalled".
 -- Прицел сверяется с реальной целью игры (Interaction.target), а не с собственным расчётом:
 -- игра ломает блок, который попал под луч, поэтому мешающий блок между глазами и целью надо ломать первым.
-local function digCell(c, dt, bx, by, bz)
+local function digCell(c, dt, bx, by, bz, escaping)
 	local world = c.world
 	local now = os.clock()
 	local baseCl = clsLive(world, bx, by, bz)
@@ -1571,12 +1823,12 @@ local function digCell(c, dt, bx, by, bz)
 		digReset()
 		return "done"
 	end
-	if band(baseCl, F_UNK + F_LIQ + F_HAZ + F_UNB) ~= 0 or dangerNearLive(world, bx, by, bz) then
+	if band(baseCl, F_UNK + F_LIQ + F_HAZ + F_UNB) ~= 0 or (not escaping and dangerNearLive(world, bx, by, bz)) then
 		setAttack(false)
 		return "unsafe"
 	end
 	local tx, ty, tz = bx, by, bz
-	local ov = Dig.override
+	local ov = not escaping and Dig.override
 	if ov then
 		if isPassable(clsLive(world, ov[1], ov[2], ov[3])) then
 			Dig.override = nil
@@ -1590,17 +1842,35 @@ local function digCell(c, dt, bx, by, bz)
 		return "unsafe"
 	end
 	local k = key3(tx, ty, tz)
-	if Dig.key ~= k then
+	local blockId=world:getBlock(tx,ty,tz)
+	if Dig.key ~= k or Dig.id~=blockId then
+		Dig.id=blockId
 		Dig.attempt=0
 		Dig.key, Dig.since, Dig.lastActive, Dig.alt, Dig.progress = k, now, now, 1, nil
 		Dig.mismatchSince, Dig.altRot, Dig.stalls = nil, 0, 0
 	end
 
 	local kind = Dig.tool
-	if band(clsLive(world, tx, ty, tz), F_FALL) ~= 0 and bestTool("shovel") then
-		kind = "shovel"
+	local slot=bestTool(kind)
+	if Falling.shovelBlock(blockId) then
+		local shovel=State.Netherite and inNether() and Falling.equipShovel(now) or bestTool("shovel")
+		if shovel then kind,slot="shovel",shovel end
 	end
-	equipTool(kind)
+	if InventoryClient.carried then setAttack(false) return "digging" end
+	if escaping and not slot then
+		-- No shovel/pickaxe: use an empty hand if possible; otherwise the held item.
+		for i=36,44 do
+			if not InventoryClient.slots[i] then selectSlotIndex(i) break end
+		end
+	end
+	if slot then
+		if selectedHotbarSlot()~=slot then
+			setAttack(false)
+			selectSlotIndex(slot)
+		end
+		local actual=InventoryClient.slots[slot]
+		if selectedHotbarSlot()~=slot or not actual or toolTier(normId(actual.id),kind)==0 then return "digging" end
+	end
 
 	local t = inter and rawget(inter,"target")
 	local match=type(t)=="table" and t.x==tx and t.y==ty and t.z==tz
@@ -1650,7 +1920,9 @@ local function digCell(c, dt, bx, by, bz)
 			Dig.mismatchSince = now
 			Dig.altRot += 1
 		end
-		if Dig.altRot >= #ALT and type(t) == "table" and not Dig.override then
+		if Dig.altRot >= #ALT and escaping then
+			Dig.altRot=0
+		elseif Dig.altRot >= #ALT and type(t) == "table" and not Dig.override then
 			-- ни одна точка не даёт попасть: мешает другой блок, ломаем его, если безопасно
 			local tc = clsLive(world, t.x, t.y, t.z)
 			if entityBlocks or (t.x == tx and t.y == ty and t.z == tz) then
@@ -1672,11 +1944,11 @@ local function digCell(c, dt, bx, by, bz)
 	end
 	if match then
 		Farm.watch(world,tx,ty,tz,now)
-		if Farm.active and Dig.tool=="pickaxe" then
+		if Farm.active and Dig.tool=="pickaxe" and not escaping then
 			local p=Retry.last
 			local mode=Farm.active==Farm.rows.Mine and "Mine" or "Netherite"
-			if not p or p.world~=world or p.x~=tx or p.y~=ty or p.z~=tz or p.mode~=mode then
-				p={world=world,x=tx,y=ty,z=tz,id=world:getBlock(tx,ty,tz),mode=mode}
+			if not p or p.world~=world or p.x~=tx or p.y~=ty or p.z~=tz or p.mode~=mode or p.id~=blockId then
+				p={world=world,x=tx,y=ty,z=tz,id=blockId,mode=mode,falling=band(classify(blockId),F_FALL)~=0}
 				Retry.last=p
 			end
 			p.at=now
@@ -1692,20 +1964,23 @@ local function digCell(c, dt, bx, by, bz)
 	if type(progress)=="number" and progress>0 and progress<=1 and progress>(Dig.progress or 0) then
 		Dig.progress=progress
 		Dig.lastActive=now
+	elseif type(progress)=="number" and progress>=0 and progress<(Dig.progress or 0) and Falling.shovelBlock(blockId) then
+		-- A new falling block can settle at the previous coordinates.
+		Dig.progress=progress
 	end
 	if now-Dig.since>CONFIG.StepTimeout or now-Dig.lastActive>CONFIG.DigStallSec then
 		setAttack(false)
 		if isPassable(clsLive(world,tx,ty,tz)) then return "digging" end
 		Dig.attempt+=1
 		if Dig.attempt>3 then
-			Nav.blockCell(tx,ty,tz)
+			if not escaping then Nav.blockCell(tx,ty,tz) end
 			return "stalled"
 		end
 		Dig.since,Dig.lastActive,Nav.stepAt,Nav.moveAt=now,now,now,now
 		Dig.alt=Dig.alt%#ALT+1
 		Dig.progress=nil
 		setStatus("Блок остался  ·  повтор "..Dig.attempt.."/3")
-		if Farm.active and Retry.last and not Retry.waiting and match then Retry.wait(Retry.last,now,1,"block") end
+		if not escaping and Farm.active and Retry.last and not Retry.waiting and match then Retry.wait(Retry.last,now,1,"block") end
 	end
 	return "digging"
 end
@@ -1868,6 +2143,16 @@ local function navTick(c, dt, now)
 	end
 
 	-- клетки, которые надо расчистить, сверху вниз как их видит луч из глаз
+	local settling=State.Netherite and inNether()
+	if settling then
+		if Falling.step~=step then Falling.step,Falling.quietUntil=step,nil end
+		if Falling.inColumn(step.x,step.y,step.z) then
+			Falling.quietUntil=now+CONFIG.GravelSettleSec
+			releaseMove()
+			setAttack(false)
+			return "digging"
+		end
+	end
 	local cells
 	if step.kind == "walk" or step.kind == "descend" then
 		cells = { { step.x, src.y + 1, step.z }, { step.x, src.y, step.z } }
@@ -1879,6 +2164,7 @@ local function navTick(c, dt, now)
 	for _, cell in cells do
 		local cl = clsLive(world, cell[1], cell[2], cell[3])
 		if not isPassable(cl) then
+			if settling and band(cl,F_FALL)~=0 then Falling.quietUntil=now+CONFIG.GravelSettleSec end
 			if goal.walkOnly or band(cl, F_UNK + F_LIQ + F_HAZ + F_UNB) ~= 0 or dangerNearLive(world, cell[1], cell[2], cell[3]) then
 				setAttack(false)
 				Nav.blockCell(cell[1], cell[2], cell[3])
@@ -1902,6 +2188,20 @@ local function navTick(c, dt, now)
 	end
 	setAttack(false)
 	digReset()
+	if settling then
+		-- The voxel may be briefly air before the falling entity becomes a block again.
+		if Falling.quietUntil and now<Falling.quietUntil then releaseMove() return "digging" end
+		if step.kind~="down" then
+			local floorCl=clsLive(world,step.x,step.y-1,step.z)
+			if not solidFloor(floorCl) or band(floorCl,F_FALL)~=0 then
+				releaseMove()
+				Nav.blockCell(step.x,step.y,step.z)
+				Nav.path=nil
+				clearPath()
+				return "planning"
+			end
+		end
+	end
 
 	if step.kind == "down" then
 		-- пол сломан: встаём по центру клетки, чтобы провалиться, дальше падаем сами
@@ -2873,7 +3173,8 @@ function Explore.clearCell(w,x,y,z,now)
 		local cy = y+h
 		if (Nav.blocked[key3(x,cy,z)] or 0)>now then return false end
 		local cl=clsLive(w,x,cy,z)
-		if band(cl,F_UNK+F_UNB+F_FALL+F_AVOID+F_HAZ+F_LIQ)~=0 or dangerNearLive(w,x,cy,z) then return false end
+		if band(cl,F_UNK+F_UNB+F_AVOID+F_HAZ+F_LIQ)~=0 or dangerNearLive(w,x,cy,z) then return false end
+		if band(cl,F_FALL)~=0 and not (State.Netherite and inNether() and Falling.shovelBlock(w:getBlock(x,cy,z))) then return false end
 	end
 	local floorCl=clsLive(w,x,y-1,z)
 	return solidFloor(floorCl) and band(floorCl,F_FALL)==0
@@ -3421,7 +3722,7 @@ local function netheriteTick(c,dt,now)
 		statusOnce(owned>=CONFIG.Netherite.tier and "Авто-незерит: перенеси кирку из второй руки в хотбар" or "Авто-незерит: нужна алмазная или незеритовая кирка")
 		return
 	end
-	selectSlotIndex(slot)
+	-- digCell owns tool selection; selecting the pickaxe here interrupts the shovel every frame.
 	if not Explore.axis then Explore.axis=((floor(c.yaw/90+.5)+1)%4+1) end
 	if not Scanner.ready and Scanner.waitUntil and now<Scanner.waitUntil then
 		releaseKeys()
@@ -3717,6 +4018,12 @@ function Retry.confirm(c,dt,now)
 	local p=Retry.last
 	if not p or Retry.waiting or not Farm.active or p.world~=c.world or not State[p.mode] then return false end
 	if not isPassable(clsLive(c.world,p.x,p.y,p.z)) then
+		if p.empty and p.mode=="Netherite" and (p.falling or band(clsLive(c.world,p.x,p.y,p.z),F_FALL)~=0) then
+			-- A new gravel block can land in exactly the same voxel; start digging it normally.
+			Retry.last=nil
+			digReset()
+			return false
+		end
 		if p.empty and world_isLoaded(c.world,p.x,p.z) and c.world:getBlock(p.x,p.y,p.z)==p.id then
 			p.empty=nil
 			Retry.wait(p,now,0,"block")
@@ -3726,7 +4033,7 @@ function Retry.confirm(c,dt,now)
 		return false
 	end
 	p.empty=(p.empty or 0)+dt
-	if p.empty<(p.mode=="Netherite" and not DebrisSet[p.id] and 0.12 or 0.20) then
+	if p.empty<(p.mode=="Netherite" and p.falling and CONFIG.GravelSettleSec or (p.mode=="Netherite" and not DebrisSet[p.id] and 0.12 or 0.20)) then
 		releaseKeys()
 		if p.mode=="Netherite" and Render.route then Render.drawAt=now else clearPath() end
 		Nav.stepAt,Nav.moveAt=now,now
@@ -3873,13 +4180,17 @@ function Rescue.inLava(c)
 	local x,y,z=curCell(c)
 	return band(clsLive(c.world,x,y,z),F_LAVA)~=0 or band(clsLive(c.world,x,y+1,z),F_LAVA)~=0
 end
-function Rescue.ready(c)
-	return State.AntiDie and not destroyed and Panel.focused and c==ctl and not State.Fly
+function Rescue.canAct(c)
+	return not destroyed and Panel.focused and c==ctl and not State.Fly
 		and not (c.frozen or c.uiBlocked or c.vehicle or c.sleepYaw or menuIsOpen() or InventoryClient.carried)
 		and not (ui and (ui.screen or ui.container or ui.chat and ui.chat.isOpen))
 		and not UserInputService:GetFocusedTextBox() and interValid(inter) and inter.enabled~=false
 		and LP:GetAttribute("MC_Dead")~=true and InventoryClient.mode~="spectator"
+		and InventoryClient.ready and type(InventoryClient.slots)=="table"
 		and not Craft.running and Seller.phase=="idle"
+end
+function Rescue.ready(c)
+	return State.AntiDie and Rescue.canAct(c)
 end
 function Rescue.restock(c,now)
 	if now<Rescue.nextSwap or not InventoryClient.ready then return false end
@@ -3982,6 +4293,82 @@ function Rescue.escape(c,dt,now)
 	setAttack(true)
 end
 
+-- PlayerPhysics.POSES defines width .6. Check the actual eye height, not only floor(sim.y).
+local Buried={world=nil}
+function Buried.target(c)
+	local ex,ey,ez=c:eyePos()
+	local x,y,z=c.sim.x,c.sim.y,c.sim.z
+	-- Controller.eye is the current pose eye offset; eyePos interpolates the
+	-- rendered position and can lag a falling player by a physics tick.
+	local eye=c.eye
+	if type(eye)~="number" or not (eye>0 and eye<=2) then eye=ey-y end
+	if not (eye>0 and eye<=2) then return nil end
+	ex,ey,ez=x,y+eye,z
+	local function test(bx,by,bz)
+		if by>=MIN_Y and by<=MAX_Y and world_isLoaded(c.world,bx,bz) and Falling.shovelBlock(c.world:getBlock(bx,by,bz)) then
+			return {x=bx,y=by,z=bz}
+		end
+	end
+	-- Clear the eye cell first, then other blocks actually overlapping the player.
+	local eye=test(floor(ex),floor(ey),floor(ez))
+	if eye then return eye end
+	local best,bestD
+	for by=floor(ey+.12),floor(y+.02),-1 do
+		for bx=floor(x-.28),floor(x+.28) do
+			for bz=floor(z-.28),floor(z+.28) do
+				local target=test(bx,by,bz)
+				if target then
+					local d=(bx+.5-ex)^2+(by+.5-ey)^2+(bz+.5-ez)^2
+					if not bestD or d<bestD then best,bestD=target,d end
+				end
+			end
+		end
+	end
+	return best
+end
+function Buried.reset()
+	if Buried.world then setAttack(false) digReset() end
+	Buried.world,Buried.cell=nil,nil
+end
+function Buried.tick(c,dt,now)
+	if not (State.Netherite and inNether()) or not Rescue.canAct(c) then
+		Buried.reset()
+		return false
+	end
+	local target=Buried.target(c)
+	if not target then
+		if Buried.world then
+			Buried.reset()
+			releaseKeys()
+			Scanner.lastStart=-math.huge
+			statusOnce("Гравий расчищен · продолжаю добычу")
+		end
+		return false
+	end
+	if Buried.world~=c.world then
+		Eat.stop()
+		releaseKeys()
+		Retry.clear()
+		dropTarget(nil)
+		Explore.goal=nil
+		Buried.world=c.world
+		Buried.cell=nil
+	end
+	local cell=key3(target.x,target.y,target.z)
+	if Buried.cell~=cell then digReset() Buried.cell=cell end
+	releaseMove()
+	statusOnce("Гравий засыпал игрока · освобождаюсь")
+	Dig.tool="pickaxe"
+	-- Break only the intersecting gravity block, using the shovel when available.
+	-- The normal game target is still required, including a ray starting inside a block.
+	local result=digCell(c,dt,target.x,target.y,target.z,true)
+	if result=="stalled" or result=="unsafe" or result=="done" then
+		setAttack(false)
+		digReset()
+	end
+	return true
+end
+
 local function setFlag(k, on)
 	if destroyed then
 		return
@@ -3993,6 +4380,7 @@ local function setFlag(k, on)
 			return
 		end
 	end
+	if on and StorageCount[k]==0 then return setStatus("ESP: тип блока не найден в этой сборке") end
 	if k=="Netherite" and on and debrisCount==0 then
 		return setStatus("Обломки не найдены в BlockRegistry")
 	end
@@ -4014,12 +4402,17 @@ local function setFlag(k, on)
 	if k=="AntiDie" or k=="Fly" then Rescue.reset() Rescue.nextSwap=0 end
 	State[k] = on
 	if k=="Mine" or k=="Netherite" or k=="Chorus" or k=="Fly" then
+		Buried.reset()
 		Retry.clear()
 		Farm.pause()
 		Explore.reset()
 		if k=="Fly" and on then releaseKeys() dropTarget(nil) end
 	end
-	if k == "Xray" then
+	if k=="StorageESP" or StorageCount[k]~=nil or k=="ESPTracers" then
+		if not StorageESP.active() then StorageESP.clear()
+		elseif ctl and StorageESP.world==ctl.world then StorageESP.refresh(ctl) end
+		if not State.ESPTracers then StorageESP.hideLines() end
+	elseif k == "Xray" then
 		if on then
 			Scanner.lastStart = -1e9
 			applyMarkers(Scanner.found)
@@ -4028,6 +4421,7 @@ local function setFlag(k, on)
 		end
 	elseif k == "Mine" or k == "Chorus" or k == "Netherite" then
 		Miner.pickRetryAt=0
+		Falling.nextSwap,Falling.step,Falling.quietUntil=0,nil,nil
 		Scanner.waitUntil=State.Netherite and (os.clock()+CONFIG.FirstScanWait) or nil
 		releaseKeys()
 		if k=="Mine" or k=="Netherite" then
@@ -4067,6 +4461,7 @@ local function setFlag(k, on)
 end
 
 local function stopAll()
+	Buried.reset()
 	Rescue.reset()
 	Eat.stop()
 	if Seller.phase~="idle" then sellFinish("Продажа остановлена",true) end
@@ -4078,9 +4473,10 @@ local function stopAll()
 	Flight.reset()
 	Craft.status("")
 	for k in State do
-		State[k] = false
+		if StorageCount[k]==nil and k~="ESPTracers" then State[k] = false end
 	end
 	Craft.abort = true
+	StorageESP.clear()
 	clearMarkers()
 	dropTarget(nil)
 	Brain.fleeing = false
@@ -4141,6 +4537,7 @@ local function farmFrame(dt)
 	local dimension=LP:GetAttribute("MC_Dimension")
 	updateHeightBounds()
 	if lastWorld and (not c or lastWorld ~= c.world or lastDimension~=dimension) then
+		Buried.reset()
 		Rescue.reset() Rescue.nextSwap=0
 		Eat.stop()
 		if Seller.phase~="idle" then Seller.fail("Мир сменился; сделка отменена") end
@@ -4161,6 +4558,7 @@ local function farmFrame(dt)
 		if State.Craft then Craft.status("Мир сменился, жду инвентарь") end
 	end
 	lastWorld,lastDimension = c and c.world,dimension
+	Panel.guard("storage ESP",StorageESP.tick,c,now,dimension)
 	sellTick()
 	if not c then
 		Eat.stop()
@@ -4181,7 +4579,7 @@ local function farmFrame(dt)
 	end
 	Farm.update(c,mode,now,dt)
 	Loot.observe(Panel.focused and (mode~=nil or State.Chorus and inEnd() and not c.uiBlocked and not Craft.running and not menuIsOpen()) and not Eat.active)
-	if not Panel.focused then Rescue.reset() Eat.stop() Progress.pause(c,now) return end
+	if not Panel.focused then Buried.reset() Rescue.reset() Eat.stop() Progress.pause(c,now) return end
 	Gaze.guard(c)
 	updateThreats(c, now)
 
@@ -4196,6 +4594,7 @@ local function farmFrame(dt)
 			local swapped=Rescue.restock(c,now)
 			if not Rescue.ready(c) then Rescue.reset() Eat.stop() return end
 			if Rescue.inLava(c) then
+				Buried.reset()
 				Rescue.escape(c,dt,now)
 				Progress.pause(c,now)
 				return
@@ -4204,6 +4603,11 @@ local function farmFrame(dt)
 			if swapped then releaseKeys() Progress.reset(c,now) return end
 		else Rescue.reset() end
 	end
+
+	-- Suffocation takes precedence over route, retries, eating and low-HP pause,
+	-- even when no shovel or pickaxe is owned. Do not act after death.
+	if State.Netherite and inNether() and (LP:GetAttribute("MC_Dead")==true or (type(currentHealth)=="number" and currentHealth<=0)) then stopAll() return end
+	if Buried.tick(c,dt,now) then Progress.pause(c,now) return end
 
 	-- сканер (X-ray, майн, хорус)
 	if State.Xray or State.Mine or State.Chorus or (State.Netherite and inNether()) then
@@ -4521,6 +4925,9 @@ local function buildGui()
 		elseif kind=="Map" then
 			path({2,5,9,2,15,5,22,2,22,19,15,22,9,19,2,22,2,5})
 			segment(9,2,9,19) segment(15,5,15,22)
+		elseif kind=="ESP" then
+			path({1,12,5,7,12,4,19,7,23,12,19,17,12,20,5,17,1,12})
+			oval(3,3,0,360)
 		elseif kind=="Cube" then
 			path({2,7,12,2,22,7,22,17,12,22,2,17,2,7,12,12,22,7}) segment(12,12,12,22)
 		end
@@ -4641,8 +5048,8 @@ local function buildGui()
 	label(main,77,5,108,52,"LUCID",26,bright,false,bold)
 	box(main,189,12,1,356,rule)
 	local pages,tabs,page={},{},nil
-	local titles={Farm="Добыча",Protection="Защита",World="Мир",Settings="Настройки",Maps="Карты",Unload="Выход",
-		Mine="Авто-майн",Netherite="Авто-незерит",Chorus="Хорус",Craft="Автокрафт",Sell="Автопродажа",Fly="Horizon",Path="Маршрут",Xray="X-Ray",Eat="Автоеда",AntiDie="Anti Die"}
+	local titles={Farm="Добыча",Protection="Защита",World="Мир",ESP="Блок ESP",ESPColor="Цвет подсветки",Settings="Настройки",Maps="Карты",Unload="Выход",
+		Mine="Авто-майн",Netherite="Авто-незерит",Chorus="Хорус",Craft="Автокрафт",Sell="Автопродажа",Fly="Horizon",Path="Маршрут",Xray="X-Ray",Eat="Автоеда",AntiDie="Anti Die",StorageESP="Подсветка блоков",ESPTracers="Трассеры",ESPChest="Сундуки",ESPBarrel="Бочки",ESPEnderChest="Эндер-сундуки"}
 	local heading=label(main,211,4,246,52,"Добыча",25,bright,false,bold)
 	local function selectPage(name)
 		if page==name then return end
@@ -4650,7 +5057,7 @@ local function buildGui()
 		heading.Text=titles[name]
 		for k,p in pages do p.Visible=k==page end
 		for k,t in tabs do
-			local on=k==page or (k=="Farm" and page=="Maps")
+			local on=k==page or (k=="Farm" and page=="Maps") or (k=="ESP" and page=="ESPColor")
 			t.bg.BackgroundTransparency=on and 0 or 1
 			t.strip.Visible=on
 			t.tint(on and accent or bright)
@@ -4660,31 +5067,31 @@ local function buildGui()
 		p.Position=UDim2.fromOffset(217,60)
 		animate(p,.14,{Position=UDim2.fromOffset(211,60)})
 	end
-	for _,name in {"Farm","Protection","World","Settings","Maps","Unload"} do
+	for _,name in {"Farm","Protection","World","ESP","Settings","Maps","ESPColor","Unload"} do
 		local p=box(main,211,60,288,254)
 		p.Name="Page_"..name
 		p.Visible=false
 		pages[name]=p
 	end
-	for i,k in {"Farm","Protection","World","Settings","Unload"} do
-		local y=i==5 and 322 or 67+(i-1)*52
-		local bg=button(main,10,y,170,46,"",rgb(67,57,40),bright,function() selectPage(k) end)
+	for i,k in {"Farm","Protection","World","ESP","Settings","Unload"} do
+		local y=i==6 and 322 or 65+(i-1)*40
+		local bg=button(main,10,y,170,38,"",rgb(67,57,40),bright,function() selectPage(k) end)
 		bg.Name="Tab_"..k
 		bg.AutoButtonColor=false
-		local strip=box(bg,1,5,3,36,accent,2)
-		local tint=icon(bg,16,11,k=="Unload" and "Power" or k,bright)
-		local caption=label(bg,52,0,117,46,titles[k],17,bright,false,i==5 and bold or medium)
+		local strip=box(bg,1,5,3,28,accent,2)
+		local tint=icon(bg,16,7,k=="Unload" and "Power" or k,bright)
+		local caption=label(bg,52,0,117,38,titles[k],16,bright,false,i==6 and bold or medium)
 		tabs[k]={bg=bg,caption=caption,strip=strip,tint=tint}
 	end
 	box(main,16,318,157,1,rule)
 	local session=label(main,25,269,145,20,"00:00:00",12,muted)
 	local status=button(main,17,287,156,29,"",nil,bright,function() selectPage("Settings") end)
 	statusLabel=label(status,8,0,147,26,"Ожидание",12,accent)
-	local function toggle(p,k,y,h,detail)
+	local function toggle(p,k,y,h,detail,colorBtn)
 		local row=button(p,0,y,288,h,"",nil,bright,function() setFlag(k,not State[k]) Panel.paint() end)
 		row.Name="Toggle_"..k
 		row.AutoButtonColor=false
-		local name=label(row,2,0,215,detail and 34 or h,titles[k],17,bright)
+		local name=label(row,2,0,colorBtn and 172 or 215,detail and 34 or h,titles[k],17,bright)
 		local desc
 		if detail then desc=label(row,2,30,219,h-33,detail,12,muted) end
 		local bar=box(row,232,(h-27)/2,54,27,sub,14)
@@ -4733,6 +5140,58 @@ local function buildGui()
 	toggle(pages.World,"Fly",98,49)
 	Flight.button=button(pages.World,0,162,288,45,Flight.actionText or "Скорость ×1",sub,accent,Flight.cycle)
 	Flight.button.Name="FlightSpeed"
+	local esp=pages.ESP
+	toggle(esp,"StorageESP",0,46)
+	toggle(esp,"ESPTracers",46,42)
+	local colorPage=pages.ESPColor
+	local swatches,espCounts={},{}
+	local editing="ESPChest"
+	local colorTitle=label(colorPage,2,0,284,30,"",17,bright,false,bold)
+	local hex=make("TextBox",colorPage,2,38,172,40,sub,9)
+	hex.Name="ESPColorHex"
+	text(hex,"#FFB941",17,bright,true,bold)
+	hex.ClearTextOnFocus=false
+	hex.PlaceholderText="#RRGGBB"
+	local preview=box(colorPage,184,38,102,40,CONFIG.StorageESP.colors.ESPChest,9)
+	stroke(preview,edge)
+	local msg=label(colorPage,2,174,284,27,"Введите HEX или выберите цвет",12,muted)
+	local function applyColor(value)
+		if not StorageESP.color(editing,value) then msg.Text="Введите 6 HEX-символов, например #FFB941" return end
+		hex.Text=CONFIG.StorageESP.hex[editing]
+		preview.BackgroundColor3=CONFIG.StorageESP.colors[editing]
+		swatches[editing].BackgroundColor3=preview.BackgroundColor3
+		msg.Text="Цвет сохранён"
+	end
+	local palette={"#FFB941","#5ADC96","#B96EFF","#FF627A","#4BC9FF","#F2F1EE","#F28040","#7FE6E0","#DCE870","#F58BDC","#6489FF","#B6BAC5"}
+	for i,value in palette do
+		local c=Color3.fromRGB(tonumber(value:sub(2,3),16),tonumber(value:sub(4,5),16),tonumber(value:sub(6,7),16))
+		local b=button(colorPage,2+(i-1)%6*48,92+math.floor((i-1)/6)*38,41,31,"",c,bright,function() applyColor(value) end)
+		b.Name="ESPColorPreset"..i
+		stroke(b,edge)
+	end
+	button(colorPage,2,210,137,40,"Назад",sub,bright,function() selectPage("ESP") end).Name="ESPColorBack"
+	button(colorPage,149,210,137,40,"Применить",rgb(67,57,40),accent,function() applyColor(hex.Text) end).Name="ESPColorApply"
+	for i,kind in {"ESPChest","ESPBarrel","ESPEnderChest"} do
+		local y=88+(i-1)*46
+		toggle(esp,kind,y,46,nil,true)
+		-- The swatch is above the toggle row and has its own touch target.
+		local sw=button(esp,170,y+8,48,30,"",CONFIG.StorageESP.colors[kind],bright,function()
+			editing=kind
+			colorTitle.Text=titles[kind]
+			hex.Text=CONFIG.StorageESP.hex[kind]
+			preview.BackgroundColor3=CONFIG.StorageESP.colors[kind]
+			msg.Text="Введите HEX или выберите цвет"
+			selectPage("ESPColor")
+		end)
+		sw.Name="Color_"..kind
+		sw.ZIndex=3
+		stroke(sw,edge)
+		swatches[kind]=sw
+		espCounts[kind]=label(esp,2,y+24,148,19,"0",11,muted)
+		-- Reserve the lower half of the label for the live count.
+		buttons[kind].label.Size=UDim2.fromOffset(168,27)
+	end
+	label(esp,2,230,282,22,("Радиус %d бл. · максимум %d"):format(CONFIG.StorageESP.radius,CONFIG.StorageESP.maxMarkers),12,muted)
 	Craft.label=toggle(pages.Settings,"Craft",0,60,"Железная кирка")
 	local detail=label(pages.Settings,2,70,284,64,"",13,bright)
 	detail.TextWrapped=true
@@ -4939,6 +5398,9 @@ local function buildGui()
 			detail.Text=statusText
 			if Craft.label then Craft.label.Text=Craft.note~="" and Craft.note or "Железная кирка" end
 			if Flight.button then Flight.button.Text=Flight.actionText or "Скорость ×1" end
+			for kind,n in espCounts do
+				n.Text=StorageCount[kind]==0 and "Н/Д" or tostring(StorageESP.counts[kind] or 0)
+			end
 		end)
 		if Panel.dirty then Panel.guard("controls",Panel.paint) end
 		if main.Visible then Panel.guard("telemetry",telemetry) end
@@ -4952,6 +5414,7 @@ end
 destroy = function()
 	if destroyed then return end
 	destroyed = true
+	Buried.reset()
 	if Seller.connection then Seller.connection:Disconnect() Seller.connection=nil end
 	Eat.stop()
 	if Seller.phase~="idle" then sellFinish("Продажа остановлена",true) end
@@ -4965,6 +5428,8 @@ destroy = function()
 		local index = table.find(ControllerClass.preTick, Flight.input)
 		if index then table.remove(ControllerClass.preTick,index) end
 	end
+	StorageESP.clear()
+	if StorageESP.overlay then pcall(function() StorageESP.overlay:Destroy() end) StorageESP.overlay=nil end
 	if Render.overlay then pcall(function() Render.overlay:Destroy() end) end
 	for k in State do
 		State[k] = false
@@ -5027,6 +5492,26 @@ Panel.guard("route setup",function()
 		overlay:Destroy()
 		warn("[LUCID] не удалось подключить экран маршрута")
 	end
+end)
+
+Panel.guard("storage tracer setup",function()
+	local overlay=Instance.new("ScreenGui")
+	overlay.Name="LucidStorageTracers"
+	overlay.IgnoreGuiInset=true
+	overlay.ScreenInsets=Enum.ScreenInsets.None
+	overlay.ResetOnSpawn=false
+	overlay.DisplayOrder=997
+	if not attachGui(overlay) then overlay:Destroy() return end
+	StorageESP.overlay=overlay
+	track(RunService.RenderStepped:Connect(function()
+		if destroyed or os.clock()<(StorageESP.renderRetryAt or 0) then return end
+		local ok=Panel.guard("ESP tracers",StorageESP.paint)
+		if not ok then
+			for _,line in StorageESP.lines do pcall(function() line.Visible=false end) end
+			StorageESP.used=0
+			StorageESP.renderRetryAt=os.clock()+1
+		end
+	end))
 end)
 
 if CONFIG.Gui.Enabled then
