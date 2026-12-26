@@ -1,6 +1,7 @@
 --!nocheck
 --[[
-	LUCID • Miner v31 Classic | Luau | основа: v30 Classic
+	LUCID • Miner v32 Classic | Luau | основа: v31 Classic
+	Anti AFK: Player.Idled, системный ввод только во время автоматического фарма; результат на клиенте не проверен.
 	Полные контуры дальних блоков маршрута; Auto Base — прямоугольная выемка с проверкой размеров и безопасного пола.
 	Netherite: резкое наведение на видимую грань, проверка Interaction.pick перед атакой, восстановление после зацикливания.
 	Crystal Aura и Anchor Aura: штатные взаимодействия, подтверждения BlockUpdate/Entities/InvSet; серверное принятие не проверено.
@@ -43,6 +44,7 @@ local CONFIG = {
 	-- ExplosiveAura: local planning bounds and wait limits, not server constants.
 	Explosives = {targetRange=6,targetFollow=3.5,selfDistance=3,maxReach=6,maxCandidates=24,scanInterval=.35,slotDelay=.15,timeout=5,cycleTimeout=45,cooldown=.65,unconfirmedTtl=30},
 	Base = {maxSide=32,maxHeight=12,maxVolume=4096,maxPasses=2,verifyBudget=96,centerTolerance=.28,moveTimeout=6,confirmSec=.2}, -- local planning limits
+	AntiIdle = {enabled=true,interval=60,resetTolerance=15}, -- local retry interval, not a game constant
 	GravelSettleSec = .35,
 	ScanInterval = 1.0,
 	ScanBudgetMs = 3,
@@ -625,6 +627,131 @@ end
 local function menuIsOpen()
 	return type(InventoryClient) == "table" and InventoryClient.menuOpen == true
 end
+
+-- Roblox's idle timer is separate from the game's synthetic InputBus (dump: InputBus.action/key/mouse).
+-- API access and actual idle-clock reset depend on the running client.
+Panel.idle=(function()
+	local A={nextTry=0,cursor=1,note="Ожидание",sent=0,resetObserved=0}
+	local keysModule
+	local function active()
+		return CONFIG.AntiIdle.enabled and not destroyed and (State.Mine or State.Netherite or State.Chorus or State.AutoBase or State.Craft)
+	end
+	local function safeKey()
+		if not keysModule then
+			local title=Client:FindFirstChild("Title")
+			local module=title and title:FindFirstChild("Keys")
+			if not module then return nil end
+			keysModule=require(module)
+		end
+		if type(keysModule)~="table" or type(keysModule.DEFAULTS)~="table" or type(keysModule.current)~="table" then return nil end
+		for _,name in {"F15","F14","F13"} do
+			local k=Enum.KeyCode[name]
+			local binding="k:"..name
+			local used=false
+			if k then
+				for _,value in CONFIG.Hotkeys do if value==k then used=true break end end
+				for _,value in keysModule.DEFAULTS do if value==binding then used=true break end end
+				for _,value in keysModule.current do if value==binding then used=true break end end
+				if not used and not UserInputService:IsKeyDown(k) then return k end
+			end
+		end
+		return nil
+	end
+	local function paired(send,k)
+		local down,err=pcall(send,true,k)
+		local up,upErr=pcall(send,false,k)
+		if not up then up,upErr=pcall(send,false,k) end
+		if not up then error("отпускание: "..tostring(upErr)) end
+		if not down then error(err) end
+	end
+	local virtual
+	local methods={
+		{name="VirtualInput",send=function()
+			local k=safeKey()
+			if not k then error("нет свободной клавиши") end
+			virtual=virtual or UserInputService:CreateVirtualInput()
+			if not virtual then error("API недоступен") end
+			paired(function(down,keyCode) virtual:SendKey(down,keyCode,false) end,k)
+		end},
+		{name="VirtualInputManager",send=function()
+			local k=safeKey()
+			if not k then error("нет свободной клавиши") end
+			local vim=game:GetService("VirtualInputManager")
+			paired(function(down,keyCode) vim:SendKeyEvent(down,keyCode,false,game) end,k)
+		end},
+		{name="VirtualUser",send=function()
+			-- No attack/use clicks or movement/jump commands. Restore cursor position.
+			local camera=workspace.CurrentCamera
+			if not camera then error("нет камеры") end
+			local p=UserInputService:GetMouseLocation()
+			local size=camera.ViewportSize
+			if p.X<0 or p.Y<0 or p.X>=size.X or p.Y>=size.Y or size.X<3 then error("курсор вне окна") end
+			local q=p+Vector2.new(p.X+1<size.X and 1 or -1,0)
+			local vu=game:GetService("VirtualUser")
+			local moved,err=pcall(function() vu:MoveMouse(q,camera.CFrame) end)
+			local restored,restoreErr=pcall(function() vu:MoveMouse(p,camera.CFrame) end)
+			if not restored then error(restoreErr) end
+			if not moved then error(err) end
+		end},
+	}
+	function A.active() return active() end
+	function A.status()
+		if not CONFIG.AntiIdle.enabled then return "Выключен" end
+		if not active() then return "Ожидает фарм" end
+		return A.note
+	end
+	function A.onIdle(age)
+		if not active() then
+			A.nextTry,A.lastAt,A.lastAge=0,nil,nil
+			A.note="Ожидание"
+			return
+		end
+		if type(age)~="number" or age~=age or age<0 or age==math.huge then return end
+		local now=os.clock()
+		if not Panel.focused or UserInputService:GetFocusedTextBox() or (ui and ui.chat and ui.chat.isOpen) then
+			A.note="Пауза: фокус / чат"
+			return
+		end
+		if now<A.nextTry then return end
+		if A.lastAt and A.lastAge then
+			-- A successful API call is not proof of activity. If the reported idle age
+			-- keeps growing, switch methods. A reset may also be genuine user input.
+			local elapsed=now-A.lastAt
+			if age+CONFIG.AntiIdle.resetTolerance<A.lastAge+elapsed then
+				A.resetObserved+=1
+				say("Anti AFK: замечен сброс таймера Idled")
+			else
+				A.cursor=A.cursor%#methods+1
+			end
+		end
+		A.nextTry=now+CONFIG.AntiIdle.interval
+		A.lastAt,A.lastAge=nil,nil
+		local first=A.cursor
+		local errors={}
+		for i=0,#methods-1 do
+			if not active() then return end
+			local idx=(first+i-1)%#methods+1
+			local method=methods[idx]
+			local ok,err=pcall(method.send)
+			if ok then
+				A.cursor=idx
+				A.lastAt,A.lastAge=now,age
+				A.sent+=1
+				A.note=(A.resetObserved>0 and "Сброс замечен · " or "Ввод · ")..method.name
+				say("Anti AFK: ввод отправлен через",method.name,"Idled:",math.floor(age))
+				return
+			end
+			errors[#errors+1]=method.name..": "..tostring(err)
+		end
+		A.note="Нет доступного ввода"
+		say("Anti AFK: "..table.concat(errors," | "))
+	end
+	function A.connect()
+		track(LP.Idled:Connect(function(age) Panel.guard("Anti AFK",A.onIdle,age) end))
+	end
+	return A
+end)()
+
 
 ---------------------------------------------------------------------------
 -- Сканирование мира (по кусочкам, чтобы не было просадок кадра)
@@ -7698,10 +7825,12 @@ local function buildGui()
 	end
 	label(esp,2,230,282,22,("Радиус %d бл. · максимум %d"):format(CONFIG.StorageESP.radius,CONFIG.StorageESP.maxMarkers),12,muted)
 	Craft.label=toggle(pages.Settings,"Craft",0,60,"Железная кирка")
-	local detail=label(pages.Settings,2,70,284,64,"",13,bright)
+	local detail=label(pages.Settings,2,70,284,43,"",13,bright)
 	detail.TextWrapped=true
-	local saleLabel=label(pages.Settings,2,136,284,61,"",13,accent)
+	local saleLabel=label(pages.Settings,2,115,284,44,"",13,accent)
 	saleLabel.TextWrapped=true
+	local idleLabel=label(pages.Settings,2,164,284,34,"Anti AFK · Ожидает фарм",12,muted)
+	idleLabel.TextWrapped=true
 	local reset=button(pages.Settings,0,205,288,42,"Сбросить положение окон",sub,bright,function()
 		resetMain() resetMap() resetBadge()
 	end)
@@ -7913,6 +8042,7 @@ local function buildGui()
 			if code and titles[code] then statusText=titles[code].." · "..flag end
 			statusLabel.Text=statusText
 			detail.Text=statusText
+		idleLabel.Text="Anti AFK · "..Panel.idle.status()
 			if Craft.label then Craft.label.Text=Craft.note~="" and Craft.note or "Железная кирка" end
 			if Flight.button then Flight.button.Text=Flight.actionText or "Скорость ×1" end
 			for kind,n in espCounts do
@@ -7982,6 +8112,7 @@ destroy = function()
 end
 
 genv.__MC_DiamondXray = { destroy = destroy }
+Panel.guard("Anti AFK setup",Panel.idle.connect)
 
 -- Main binds MCFrame at Camera + 1. Render all overlays after the
 -- game camera and the remote rig/tag transforms have been updated.
